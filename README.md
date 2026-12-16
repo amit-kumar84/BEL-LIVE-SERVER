@@ -70,7 +70,7 @@ Build the Windows desktop installer with `build_desktop.bat`. Setup requires
 administrator approval so it can stop any existing BEL CyberNOC Windows
 services before replacing an older installation. Upgrades keep the existing
 per-user configuration and history; the installer does not delete application
-data. The version 1.0.7 installer is written to `release-v1.0.7` so previous
+data. The version 1.0.8 installer is written to `release-v1.0.8` so previous
 builds are not overwritten.
 
 ## Manual development startup

@@ -70,7 +70,7 @@ async def lifespan(app: FastAPI):
     await app.state.system_metrics.stop()
 
 
-app = FastAPI(title="BEL CyberNOC Local API", version="1.0.7", lifespan=lifespan)
+app = FastAPI(title="BEL CyberNOC Local API", version="1.0.8", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8000"],

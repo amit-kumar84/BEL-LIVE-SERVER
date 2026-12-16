@@ -1,5 +1,5 @@
 // BEL Cyber Network Operations Status — primary operations dashboard surface.
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, AlertTriangle, ArrowDown, ArrowUp, AudioLines, Check, ChevronRight, Clock3, Download, Gauge, LockKeyhole, LogOut, Maximize, Minimize, Monitor, Moon, Network, Plus, Radio, Router, Settings2, ShieldCheck, Signal, Sun, Upload, Wifi, WifiOff, X } from 'lucide-react';
 import { api, websocketUrl } from './api';
 import { alertAudio } from './audioQueue';
@@ -18,7 +18,7 @@ declare global {
 }
 
 const emptyData: DashboardData = { monitors: [], events: [], server_time: '' };
-type DisplayTheme = 'cybertech' | 'classic' | 'modern';
+type DisplayTheme = 'cybertech' | 'classic' | 'modern' | 'orbit';
 type ModernColorMode = 'light' | 'dark';
 const statusLabels: Record<string, string> = { online: 'OPERATIONAL', degraded: 'DEGRADED', down: 'OFFLINE', gateway_down: 'GATEWAY NO REPLY', upstream_down: 'TARGET NO REPLY', application_down: 'APP FAILURE', unknown: 'AWAITING PROBE', disabled: 'DISABLED', stale: 'DATA STALE' };
 const bootSequence = [
@@ -151,13 +151,14 @@ export default function Dashboard() {
   const [showBootSequence, setShowBootSequence] = useState(true);
   const [bootStep, setBootStep] = useState(0);
   const [bootProgress, setBootProgress] = useState(0);
+  const [bootAudioBlocked, setBootAudioBlocked] = useState(false);
   const [bootAudioSource] = useState(() => bootAudioFiles[Math.floor(Math.random() * bootAudioFiles.length)]);
   const [backendOfflineAlertShown, setBackendOfflineAlertShown] = useState(false);
   const [exportDates, setExportDates] = useState({ start: istDate(), end: istDate() });
   const [exportMonitorId, setExportMonitorId] = useState('');
   const [displayTheme, setDisplayTheme] = useState<DisplayTheme>(() => {
     const saved = window.localStorage.getItem('bel-cybernoc-theme');
-    return saved === 'classic' || saved === 'modern' ? saved : 'cybertech';
+    return saved === 'classic' || saved === 'modern' || saved === 'orbit' ? saved : 'cybertech';
   });
   const [modernColorMode, setModernColorMode] = useState<ModernColorMode>(() => window.localStorage.getItem('bel-cybernoc-modern-mode') === 'dark' ? 'dark' : 'light');
   const [cardsPerRow, setCardsPerRow] = useState(() => {
@@ -176,6 +177,17 @@ export default function Dashboard() {
   const silentAlertTimerRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const bootAudioRef = useRef<HTMLAudioElement | null>(null);
+  const playBootAudio = useCallback(() => {
+    const audio = bootAudioRef.current;
+    if (!audio) return;
+    void audio.play().then(() => setBootAudioBlocked(false)).catch((error: unknown) => {
+      if (error instanceof DOMException && error.name === 'NotAllowedError') {
+        setBootAudioBlocked(true);
+      } else {
+        console.error('Unable to play boot audio.', error);
+      }
+    });
+  }, []);
   const applyDashboardData = (next: DashboardData) => {
     setData(next);
     monitorsRef.current = next.monitors;
@@ -247,25 +259,25 @@ export default function Dashboard() {
       audio.pause();
       setShowBootSequence(false);
     };
-    const startAudio = () => void audio.play().catch((error: unknown) => {
-      if (!(error instanceof DOMException) || error.name !== 'NotAllowedError') console.error('Unable to play boot audio.', error);
-    });
     const handleMetadata = () => {
       window.setTimeout(() => {
-        if (!audio.ended) startAudio();
+        if (!audio.ended) playBootAudio();
       }, 0);
     };
+    const handlePlay = () => setBootAudioBlocked(false);
     audio.addEventListener('loadedmetadata', handleMetadata);
     audio.addEventListener('timeupdate', updateProgress);
     audio.addEventListener('ended', finishBoot);
+    audio.addEventListener('play', handlePlay);
     if (audio.readyState >= 1) handleMetadata();
     return () => {
       audio.removeEventListener('loadedmetadata', handleMetadata);
       audio.removeEventListener('timeupdate', updateProgress);
       audio.removeEventListener('ended', finishBoot);
+      audio.removeEventListener('play', handlePlay);
       audio.pause();
     };
-  }, [showBootSequence]);
+  }, [playBootAudio, showBootSequence]);
 
   useEffect(() => {
     if (window.belCyberNoc) alertAudio.unlock();
@@ -625,7 +637,7 @@ export default function Dashboard() {
 
   return <main className={`screen theme-${displayTheme} ${displayTheme === 'modern' ? `modern-${modernColorMode}` : ''}`} onPointerDown={() => {
     alertAudio.unlock();
-    if (showBootSequence) void bootAudioRef.current?.play().catch(() => undefined);
+    if (showBootSequence) playBootAudio();
     if (!backend && backendOfflineAlertShown) void backendOfflineAudioRef.current?.play().catch(() => undefined);
   }}>
     <div className="scene-grid" aria-hidden="true" /><div className="scene-scan" aria-hidden="true" />
@@ -644,6 +656,7 @@ export default function Dashboard() {
         <div className="boot-detail">AUTHENTICATING NETWORK OPERATIONS ENVIRONMENT</div>
         <div className="boot-progress"><span style={{ width: `${Math.round(bootProgress * 100)}%` }} /></div>
         <div className="boot-counter">SYSTEM STARTUP <b>{String(Math.round(bootProgress * 100)).padStart(3, '0')}%</b></div>
+        {bootAudioBlocked && <button type="button" className="boot-audio-enable" onClick={playBootAudio}>ENABLE STARTUP AUDIO <AudioLines size={13} /></button>}
       </div>
     </div>}
     {!backend && !showBootSequence && <div className="backend-offline-overlay" role="alert" aria-live="assertive">
@@ -757,6 +770,7 @@ export default function Dashboard() {
                 <button type="button" className={displayTheme === 'cybertech' ? 'selected' : ''} aria-pressed={displayTheme === 'cybertech'} onClick={() => chooseDisplayTheme('cybertech')}>CYBERTECH</button>
                 <button type="button" className={displayTheme === 'classic' ? 'selected' : ''} aria-pressed={displayTheme === 'classic'} onClick={() => chooseDisplayTheme('classic')}>CLASSIC</button>
                 <button type="button" className={displayTheme === 'modern' ? 'selected' : ''} aria-pressed={displayTheme === 'modern'} onClick={() => chooseDisplayTheme('modern')}>MODERN</button>
+                <button type="button" className={displayTheme === 'orbit' ? 'selected' : ''} aria-pressed={displayTheme === 'orbit'} onClick={() => chooseDisplayTheme('orbit')}>ORBITAL</button>
               </div>
             </div>
             <div className="export-settings"><div className="form-section-title">INCIDENT LOG EXPORT <span className="optional">IST · 12-HOUR FORMAT</span></div><label className="export-monitor-select">LINE<select value={exportMonitorId} onChange={(event) => setExportMonitorId(event.target.value)}><option value="">ALL LINES</option>{data.monitors.map((item) => <option key={item.config.id} value={item.config.id}>{item.config.name}</option>)}</select></label><div className="export-dates"><label>FROM<input type="date" value={exportDates.start} onChange={(event) => setExportDates((current) => ({ ...current, start: event.target.value }))} /></label><label>TO<input type="date" value={exportDates.end} onChange={(event) => setExportDates((current) => ({ ...current, end: event.target.value }))} /></label></div><button type="button" className="add-monitor export-button" onClick={() => void exportIncidents()}><Download size={14} /> EXPORT EXCEL CSV</button></div>
