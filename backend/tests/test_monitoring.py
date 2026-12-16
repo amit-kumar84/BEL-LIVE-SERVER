@@ -1,12 +1,13 @@
 # BEL Cyber Network Operations Status — monitoring state and throughput tests.
 import asyncio
+import sqlite3
 
 import pytest
 
 from app.audio import safe_audio_file
 from app.database import HistoryStore
 from app.models import MonitorConfig, MonitorList
-from app.monitoring import bandwidth_delta, down_alert_due, normalize_mac_address, parse_arp_entries, parse_bridge_fdb_mac, parse_ping_latency, should_emit_down_reminder, snmp_connected_clients, update_state
+from app.monitoring import MonitorEngine, bandwidth_delta, classify_probe_status, down_alert_due, normalize_mac_address, parse_arp_entries, parse_bridge_fdb_mac, parse_ping_failure, parse_ping_latency, should_emit_down_reminder, snmp_connected_clients, update_endpoint_reachability, update_state
 
 
 def config(**overrides):
@@ -106,6 +107,35 @@ def test_failure_reason_and_alert_transition_are_deduplicated():
         assert transition is None
 
 
+def test_endpoint_reachability_uses_failure_and_recovery_thresholds():
+    state = {"gateway_reachable": True}
+
+    assert update_endpoint_reachability(state, "gateway", False, 3, 2) is True
+    assert update_endpoint_reachability(state, "gateway", False, 3, 2) is True
+    assert update_endpoint_reachability(state, "gateway", False, 3, 2) is False
+    assert update_endpoint_reachability(state, "gateway", True, 3, 2) is False
+    assert update_endpoint_reachability(state, "gateway", True, 3, 2) is True
+
+    first_sample = {}
+    assert update_endpoint_reachability(first_sample, "target", False, 3, 2) is None
+    assert update_endpoint_reachability(first_sample, "target", False, 3, 2) is None
+    assert update_endpoint_reachability(first_sample, "target", False, 3, 2) is False
+
+
+def test_probe_status_counts_gateway_or_target_failure_as_down():
+    assert classify_probe_status(False, True, True, 10, 10, 150) == "gateway_down"
+    assert classify_probe_status(True, False, True, 10, None, 150) == "upstream_down"
+    assert classify_probe_status(False, False, None, None, None, 150) == "gateway_down"
+    assert classify_probe_status(True, True, False, 10, 10, 150) == "application_down"
+
+
+def test_probe_status_is_degraded_only_when_either_latency_exceeds_threshold():
+    assert classify_probe_status(True, True, None, 151, 10, 150) == "degraded"
+    assert classify_probe_status(True, True, None, 10, 151, 150) == "degraded"
+    assert classify_probe_status(True, True, None, 150, 150, 150) == "online"
+    assert classify_probe_status(True, True, None, 10, 10, 150) == "online"
+
+
 def test_bandwidth_handles_counter_wrap_and_reset():
     assert bandwidth_delta(100, 300, 2, 32) == 800
     assert bandwidth_delta((1 << 32) - 20, 10, 1, 32) == 240
@@ -117,6 +147,18 @@ def test_ping_latency_preserves_windows_under_one_millisecond_reading():
     assert parse_ping_latency("Reply from 192.0.2.1: time<1ms TTL=128") == 0.5
     assert parse_ping_latency("Reply from 192.0.2.1: time=14ms TTL=128") == 14
     assert parse_ping_latency("Reply from 192.0.2.1: TTL=128") is None
+
+
+def test_ping_failure_distinguishes_timeout_unreachable_and_local_error():
+    assert parse_ping_failure("Request timed out.") == {
+        "failure_reason": "timeout", "responder": None,
+    }
+    assert parse_ping_failure("Reply from 192.0.2.254: Destination host unreachable.") == {
+        "failure_reason": "destination_unreachable", "responder": "192.0.2.254",
+    }
+    assert parse_ping_failure("General failure.") == {
+        "failure_reason": "local_network_error", "responder": None,
+    }
 
 
 def test_parse_arp_entries_returns_only_valid_ipv4_rows():
@@ -180,6 +222,203 @@ def test_history_returns_gateway_and_target_reachability(tmp_path):
     assert sample["gateway_reachable"] == 1
     assert sample["target_reachable"] == 1
     assert sample["gateway_latency_ms"] == 13.0
+
+
+def test_history_migration_preserves_legacy_loss_as_target_loss(tmp_path):
+    path = tmp_path / "legacy-history.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """CREATE TABLE samples (
+                id INTEGER PRIMARY KEY, monitor_id TEXT NOT NULL, checked_at TEXT NOT NULL,
+                status TEXT NOT NULL, gateway_reachable INTEGER, target_reachable INTEGER,
+                gateway_latency_ms REAL, latency_ms REAL, packet_loss_pct REAL,
+                rx_bps REAL, tx_bps REAL
+            )"""
+        )
+        connection.execute(
+            "INSERT INTO samples (monitor_id, checked_at, status, packet_loss_pct) VALUES (?, ?, ?, ?)",
+            ("line-a", "2026-10-17T00:00:00+00:00", "online", 12.5),
+        )
+
+    sample = HistoryStore(path).recent_samples("line-a", 1)[0]
+
+    assert sample["gateway_packet_loss_pct"] is None
+    assert sample["target_packet_loss_pct"] == 12.5
+
+
+def test_daily_uptime_is_based_on_saved_status_and_excludes_long_gaps(tmp_path):
+    store = HistoryStore(tmp_path / "uptime.sqlite3")
+    start = "2026-10-17T00:00:00+00:00"
+    store.save_sample({
+        "monitor_id": "line-a", "checked_at": start, "status": "online",
+        "gateway_reachable": 1, "target_reachable": 1,
+        "gateway_latency_ms": None, "latency_ms": None, "packet_loss_pct": None,
+        "rx_bps": None, "tx_bps": None,
+    })
+    store.save_sample({
+        "monitor_id": "line-a", "checked_at": "2026-10-17T00:00:10+00:00", "status": "application_down",
+        "gateway_reachable": 1, "target_reachable": 1,
+        "gateway_latency_ms": None, "latency_ms": None, "packet_loss_pct": None,
+        "rx_bps": None, "tx_bps": None,
+    })
+
+    uptime, coverage = store.daily_uptime_metrics(
+        "line-a", start, "2026-10-17T00:02:00+00:00", max_gap_seconds=30,
+    )
+
+    assert uptime == 25.0
+    assert coverage == 33.33
+
+
+def test_daily_uptime_has_no_value_without_samples(tmp_path):
+    store = HistoryStore(tmp_path / "uptime.sqlite3")
+
+    assert store.daily_uptime_metrics(
+        "line-a", "2026-10-17T00:00:00+00:00",
+        "2026-10-17T00:01:00+00:00", max_gap_seconds=30,
+    ) == (None, 0.0)
+
+
+def test_monitor_engine_tracks_gateway_and_target_packet_loss_separately(tmp_path, monkeypatch):
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    monitor = config(throughput_enabled=False)
+
+    async def ping(host, _timeout_ms, _source_ip=None):
+        reachable = host == monitor.gateway_ip
+        return {"reachable": reachable, "latency_ms": 4.0 if reachable else None}
+
+    async def publish(_message):
+        return None
+
+    monkeypatch.setattr("app.monitoring.ping", ping)
+    monkeypatch.setattr(
+        "app.monitoring.connected_clients",
+        lambda *_args: {"count": 0, "source": "windows-arp", "endpoint": monitor.gateway_ip},
+    )
+    engine = MonitorEngine([monitor], store, publish)
+
+    async def run_one_probe():
+        sample_saved = asyncio.Event()
+        original_save_sample = store.save_sample
+
+        def save_sample(sample):
+            original_save_sample(sample)
+            sample_saved.set()
+
+        store.save_sample = save_sample
+        task = asyncio.create_task(engine._run_monitor(monitor))
+        await asyncio.wait_for(sample_saved.wait(), timeout=2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_one_probe())
+    sample = store.recent_samples(monitor.id, 1)[0]
+
+    assert sample["gateway_packet_loss_pct"] == 0
+    assert sample["target_packet_loss_pct"] == 100
+
+
+@pytest.mark.parametrize(
+    ("gateway_reachable", "target_reachable", "expected_status", "expected_detail"),
+    [
+        (False, True, "gateway_down", "GATEWAY DOWN"),
+        (True, False, "upstream_down", "TARGET DOWN"),
+    ],
+)
+def test_monitor_engine_counts_failed_endpoint_as_down_despite_tcp_success(
+    tmp_path, monkeypatch, gateway_reachable, target_reachable, expected_status, expected_detail,
+):
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    monitor = config(throughput_enabled=False, tcp_port=443, failure_threshold=1)
+
+    async def ping(host, _timeout_ms, _source_ip=None):
+        reachable = gateway_reachable if host == monitor.gateway_ip else target_reachable
+        return {"reachable": reachable, "latency_ms": 10.0 if reachable else None}
+
+    async def tcp_check(*_args):
+        return True
+
+    async def publish(_message):
+        return None
+
+    monkeypatch.setattr("app.monitoring.ping", ping)
+    monkeypatch.setattr("app.monitoring.tcp_check", tcp_check)
+    monkeypatch.setattr(
+        "app.monitoring.connected_clients",
+        lambda *_args: {"count": 0, "source": "windows-arp", "endpoint": monitor.gateway_ip},
+    )
+    engine = MonitorEngine([monitor], store, publish)
+
+    async def run_one_probe():
+        sample_saved = asyncio.Event()
+        original_save_sample = store.save_sample
+
+        def save_sample(sample):
+            original_save_sample(sample)
+            sample_saved.set()
+
+        store.save_sample = save_sample
+        task = asyncio.create_task(engine._run_monitor(monitor))
+        await asyncio.wait_for(sample_saved.wait(), timeout=2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_one_probe())
+
+    sample = store.recent_samples(monitor.id, 1)[0]
+    assert sample["status"] == expected_status
+    assert engine.snapshot()["monitors"][0]["status"] == expected_status
+    assert store.recent_events()[0]["detail"] == expected_detail
+
+
+def test_monitor_engine_keeps_tcp_and_http_results_separate(tmp_path, monkeypatch):
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    monitor = config(throughput_enabled=False, tcp_port=443, http_url="https://service.example/health", failure_threshold=1)
+
+    async def ping(_host, _timeout_ms, _source_ip=None):
+        return {"reachable": True, "latency_ms": 10.0}
+
+    async def tcp_check(*_args):
+        return False
+
+    async def http_check(*_args):
+        return True
+
+    async def publish(_message):
+        return None
+
+    monkeypatch.setattr("app.monitoring.ping", ping)
+    monkeypatch.setattr("app.monitoring.tcp_check", tcp_check)
+    monkeypatch.setattr("app.monitoring.http_check", http_check)
+    monkeypatch.setattr(
+        "app.monitoring.connected_clients",
+        lambda *_args: {"count": 0, "source": "windows-arp", "endpoint": monitor.gateway_ip},
+    )
+    engine = MonitorEngine([monitor], store, publish)
+
+    async def run_one_probe():
+        sample_saved = asyncio.Event()
+        original_save_sample = store.save_sample
+
+        def save_sample(sample):
+            original_save_sample(sample)
+            sample_saved.set()
+
+        store.save_sample = save_sample
+        task = asyncio.create_task(engine._run_monitor(monitor))
+        await asyncio.wait_for(sample_saved.wait(), timeout=2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_one_probe())
+
+    sample = store.recent_samples(monitor.id, 1)[0]
+    snapshot = engine.snapshot()["monitors"][0]
+    assert sample["status"] == "application_down"
+    assert sample["tcp_reachable"] == 0
+    assert sample["http_reachable"] == 1
+    assert snapshot["probe_diagnostics"]["tcp_reachable"] is False
+    assert snapshot["probe_diagnostics"]["http_reachable"] is True
 
 
 def test_down_audio_reminder_interval_is_thirty_minutes():

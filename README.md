@@ -64,6 +64,15 @@ For the complete Windows Service and automatic full-screen startup setup, see
 
 The first startup requires internet access to download dependencies. Runtime monitoring does not use a cloud service.
 
+## Desktop installer
+
+Build the Windows desktop installer with `build_desktop.bat`. Setup requires
+administrator approval so it can stop any existing BEL CyberNOC Windows
+services before replacing an older installation. Upgrades keep the existing
+per-user configuration and history; the installer does not delete application
+data. The version 1.0.7 installer is written to `release-v1.0.7` so previous
+builds are not overwritten.
+
 ## Manual development startup
 
 Backend:
@@ -95,7 +104,13 @@ Expected response:
 
 ## First-run administration
 
-Monitor configuration changes require the local administrator password. The generated password is stored in `data\admin.password`. Set `CYBERNOC_ADMIN_PASSWORD` in a private `.env` when an explicit password is required.
+Monitor configuration changes require the local administrator password. A
+random password is generated on first launch and stored in
+`data\admin.password`; for the desktop app, find it under
+`%APPDATA%\BEL CyberNOC\data\admin.password`. The installer update rotates the
+legacy built-in password to a random one while preserving other application
+data. Set `CYBERNOC_ADMIN_PASSWORD` in a private `.env` when an explicit
+password is required.
 
 Never commit `data\`, `.env`, passwords, logs, or database files. The default server binding is loopback-only; do not change it to `0.0.0.0` without reviewing authentication, CORS, and firewall exposure.
 
@@ -113,7 +128,7 @@ For each line:
 6. Tune interval, timeout, failure, recovery, latency, and packet-loss thresholds.
 7. Enable the monitor and save the configuration.
 
-Gateway and remote-target probes are independent. A source IP does not install routes or guarantee provider-specific WAN routing; required routes and policy routing must be provisioned by the network administrator.
+Gateway and remote-target probes are independent. If either endpoint is unreachable for the configured failure threshold, the line is counted as down and its incident identifies the gateway or target; configured TCP/HTTP checks do not override a failed gateway or target ping. A line is degraded only when both endpoints respond but either measured latency exceeds the configured latency warning (150 ms by default). Packet-loss history does not itself change the line to degraded. A source IP does not install routes or guarantee provider-specific WAN routing; required routes and policy routing must be provisioned by the network administrator.
 
 ## Throughput collection
 

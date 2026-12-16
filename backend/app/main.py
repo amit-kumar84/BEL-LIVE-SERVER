@@ -70,7 +70,7 @@ async def lifespan(app: FastAPI):
     await app.state.system_metrics.stop()
 
 
-app = FastAPI(title="BEL CyberNOC Local API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="BEL CyberNOC Local API", version="1.0.7", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8000"],
@@ -182,6 +182,7 @@ async def export_incidents(
     request: Request,
     start: date,
     end: date,
+    monitor_id: str | None = None,
     _: str = Depends(require_admin),
 ):
     if end < start:
@@ -191,7 +192,7 @@ async def export_incidents(
     ist = timezone(timedelta(hours=5, minutes=30), name="IST")
     start_at = datetime.combine(start, datetime.min.time(), tzinfo=ist).astimezone(timezone.utc).isoformat()
     end_at = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=ist).astimezone(timezone.utc).isoformat()
-    rows = request.app.state.store.incident_rows_between(start_at, end_at)
+    rows = request.app.state.store.incident_rows_between(start_at, end_at, monitor_id)
     output = io.StringIO(newline="")
     writer = csv.DictWriter(
         output,

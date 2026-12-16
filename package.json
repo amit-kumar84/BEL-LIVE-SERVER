@@ -1,7 +1,9 @@
 {
   "name": "bel-cybernoc",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.7",
+  "author": "Amit Kumar",
+  "description": "BEL CyberNOC local network monitoring desktop application",
   "type": "module",
   "license": "MIT",
   "main": "desktop/main.cjs",
@@ -87,7 +89,7 @@
     },
     "nsis": {
       "oneClick": false,
-      "perMachine": false,
+      "perMachine": true,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,

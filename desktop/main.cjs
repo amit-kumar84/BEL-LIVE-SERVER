@@ -3,7 +3,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
-const { FOCUS_RETURN_DELAY_MS, shouldRestoreWindow, shouldForceWindowFocus } = require('./window-policy.cjs');
+const { FOCUS_RETURN_DELAY_MS, shouldRestoreWindow } = require('./window-policy.cjs');
 
 const host = '127.0.0.1';
 const port = 8000;
@@ -27,7 +27,6 @@ ipcMain.handle('bel:fullscreen:toggle', () => {
   return mainWindow.isFullScreen();
 });
 ipcMain.handle('bel:window:focus', focusDashboardWindow);
-ipcMain.handle('bel:audio:alert', () => ensureAlertAudioAtFullVolume());
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -37,7 +36,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(() => {
-    if (app.isPackaged) powerSaveBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+    if (kioskMode) powerSaveBlockerId = powerSaveBlocker.start('prevent-display-sleep');
     return startDesktopApp();
   });
 }
@@ -226,7 +225,7 @@ async function openWindow(url) {
     },
   });
   mainWindow.on('blur', () => {
-    if (app.isPackaged) scheduleDashboardRestore();
+    if (kioskMode) scheduleDashboardRestore();
   });
   mainWindow.on('focus', cancelDashboardRestore);
   mainWindow.on('enter-full-screen', () => mainWindow?.webContents.send('bel:fullscreen:changed', true));
@@ -340,13 +339,6 @@ function ensureAlertAudioAtFullVolume() {
     return false;
   }
   return true;
-}
-
-function triggerAlertFocusIfNeeded({ alertActive } = {}) {
-  if (!alertActive || !mainWindow || mainWindow.isDestroyed()) return;
-  const shouldForce = shouldForceWindowFocus({ alertActive, isWindowFocused: mainWindow.isFocused() });
-  if (!shouldForce) return;
-  focusDashboardWindow();
 }
 
 function showStartupError(message) {

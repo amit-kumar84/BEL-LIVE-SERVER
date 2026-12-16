@@ -62,13 +62,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File build\prepare_installer_
 if errorlevel 1 goto :failed
 
 echo Creating the Windows desktop installer...
-call npx electron-builder --win nsis --publish never
+call npx electron-builder --win nsis --publish never --config.directories.output=release-v1.0.7 --config.electronDist=node_modules/electron/dist
 if errorlevel 1 goto :failed
 
 echo.
 echo =========================================================
 echo YOUR DESKTOP INSTALLER IS READY!
-echo Installer location: "%ROOT%\release"
+echo Installer location: "%ROOT%\release-v1.0.7"
 echo =========================================================
 exit /b 0
 

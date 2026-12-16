@@ -1,8 +1,10 @@
 # BEL Cyber Network Operations Status — local configuration and runtime paths.
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -17,7 +19,7 @@ CONFIG_PATH = Path(os.getenv("CYBERNOC_CONFIG", str(DATA_DIR / "monitors.json"))
 DATABASE_PATH = Path(os.getenv("CYBERNOC_DATABASE", str(DATA_DIR / "cybernoc.sqlite3"))).resolve()
 AUDIO_DIR = Path(os.getenv("CYBERNOC_AUDIO_DIR", r"C:\CyberNOC\audio")).resolve()
 ADMIN_PASSWORD_PATH = DATA_DIR / "admin.password"
-DEFAULT_ADMIN_PASSWORD = "hactor@3200"
+LEGACY_DEFAULT_ADMIN_PASSWORD_SHA256 = "653c2132e5705cb1a79daf6f8277beba4c01f3e4ea6f1175b25af04a0bb22c0a"
 
 
 def ensure_admin_password() -> str:
@@ -25,9 +27,17 @@ def ensure_admin_password() -> str:
     if configured:
         return configured
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not ADMIN_PASSWORD_PATH.exists():
-        ADMIN_PASSWORD_PATH.write_text(DEFAULT_ADMIN_PASSWORD, encoding="utf-8")
-    return ADMIN_PASSWORD_PATH.read_text(encoding="utf-8").strip()
+    if ADMIN_PASSWORD_PATH.exists():
+        password = ADMIN_PASSWORD_PATH.read_text(encoding="utf-8").strip()
+        stored_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+        if password and not secrets.compare_digest(stored_hash, LEGACY_DEFAULT_ADMIN_PASSWORD_SHA256):
+            return password
+
+    password = secrets.token_urlsafe(32)
+    temporary = ADMIN_PASSWORD_PATH.with_suffix(".password.tmp")
+    temporary.write_text(f"{password}\n", encoding="utf-8")
+    temporary.replace(ADMIN_PASSWORD_PATH)
+    return password
 
 
 def load_monitors() -> list[MonitorConfig]:

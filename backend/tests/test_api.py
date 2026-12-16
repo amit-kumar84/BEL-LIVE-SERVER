@@ -5,6 +5,7 @@ import wave
 from fastapi.testclient import TestClient
 
 from app import config as config_module
+from app.database import HistoryStore
 from app import main as main_module
 from app.main import app
 from app.models import MonitorConfig
@@ -55,6 +56,39 @@ def test_no_audio_mapping_persists_after_configuration_reload(tmp_path, monkeypa
     assert loaded[0].audio_down is None
     assert loaded[0].audio_recovered is None
     assert loaded[0].audio_reminder is None
+
+
+def test_admin_password_is_generated_and_persisted(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config_module, "ADMIN_PASSWORD_PATH", tmp_path / "admin.password")
+
+    password = config_module.ensure_admin_password()
+
+    assert len(password) >= 40
+    assert config_module.ensure_admin_password() == password
+    assert (tmp_path / "admin.password").read_text(encoding="utf-8").strip() == password
+
+
+def test_legacy_default_admin_password_is_rotated(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_module, "DATA_DIR", tmp_path)
+    password_path = tmp_path / "admin.password"
+    monkeypatch.setattr(config_module, "ADMIN_PASSWORD_PATH", password_path)
+    password_path.write_text("hactor@3200", encoding="utf-8")
+
+    password = config_module.ensure_admin_password()
+
+    assert password != "hactor@3200"
+    assert password_path.read_text(encoding="utf-8").strip() == password
+
+
+def test_incident_export_query_can_filter_to_one_monitor(tmp_path):
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    store.save_event({"monitor_id": "line-a", "monitor_name": "Line A", "occurred_at": "2026-10-30T10:00:00+00:00", "kind": "down", "detail": "timeout"})
+    store.save_event({"monitor_id": "line-b", "monitor_name": "Line B", "occurred_at": "2026-10-30T10:05:00+00:00", "kind": "down", "detail": "timeout"})
+
+    rows = store.incident_rows_between("2026-10-30T00:00:00+00:00", "2026-10-31T00:00:00+00:00", "line-a")
+
+    assert [row["monitor_name"] for row in rows] == ["Line A"]
 
 
 def test_admin_session_validation_and_logout():

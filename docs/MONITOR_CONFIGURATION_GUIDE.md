@@ -60,8 +60,8 @@ Saving a monitor sends the configuration to the local backend, which validates i
 | --- | --- | --- |
 | **Down after N failures** | 1-20; default 3. | Number of consecutive failed check results before a down incident is created. At a 5-second interval and threshold 3, expect approximately three check cycles before a down alert; actual timing also depends on timeout and check work. |
 | **Recover after N OK** | 1-20; default 2. | Number of consecutive successful checks required before a down monitor is marked recovered. This prevents a single reply from clearing a persistent outage. |
-| **Latency warning (ms)** | Greater than 0 and at most 60,000; default 150. | A successful target response above this threshold can mark the line degraded. Choose a value appropriate to the target and path. |
-| **Packet-loss warning (%)** | 0-100; default 5. | If recent target-probe loss reaches this threshold, an otherwise online line can be marked degraded. The value is derived from a rolling window of recent checks, not a carrier-provided statistic. |
+| **Latency warning (ms)** | Greater than 0 and at most 60,000; default 150. | When both gateway and target respond, latency above this threshold on either endpoint marks the line degraded. |
+| **Packet-loss warning (%)** | 0-100; default 5. | Retained for configuration compatibility; packet loss is displayed from recent probes but does not itself mark the line degraded. |
 
 The dashboard's packet-loss reading is not the same as daily downtime. Daily uptime is calculated separately from stored reachability samples. Because checks are periodic, very short interruptions between checks may not be recorded.
 
@@ -155,7 +155,7 @@ The packaged app uses `C:\CyberNOC\audio`. Audio files must be valid MP3/WAV fil
 | --- | --- |
 | Monitor stays `UNKNOWN` | Confirm the monitor is enabled and saved; wait for the first probe; inspect the target and gateway values. |
 | Gateway is online but target is down | Verify the remote target and route beyond the gateway; check whether ICMP is filtered. Add an authorized TCP/HTTP check if appropriate. |
-| Line becomes degraded unexpectedly | Review recent target latency/loss, warning thresholds, timeout, and whether the target rate-limits ICMP. |
+| Line becomes degraded unexpectedly | Review gateway and target RTT against the configured latency warning. Packet loss alone does not mark the line degraded. |
 | Down alert is delayed | Down requires the configured number of consecutive failed cycles. Consider interval, timeout, and failure threshold together. |
 | RX/TX shows `N/A` or unexpectedly low traffic | Confirm RX/TX is enabled, SNMP is reachable, community and interface index are correct, and whether the card is using the local-adapter fallback. |
 | Node count is small or zero | Check the displayed source. ARP is an estimate; SNMP needs device support, read-only access, and the correct management device/VLAN view. |

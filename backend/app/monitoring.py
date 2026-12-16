@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import ipaddress
+import logging
 import re
 import socket
 import subprocess
@@ -21,11 +22,16 @@ from .models import MonitorConfig
 
 DEFAULT_ALERT_REPEAT_MINUTES = 30
 PING_LATENCY_RE = re.compile(r"\btime(?P<under><)?\s*(?:=\s*)?(?P<value>\d+(?:\.\d+)?)\s*ms", re.IGNORECASE)
+PING_UNREACHABLE_RE = re.compile(
+    r"\bReply from (?P<responder>[0-9a-f:.]+):\s*Destination host unreachable\b",
+    re.IGNORECASE,
+)
 ARP_ENTRY_RE = re.compile(
     r"^\s*(?P<ip>\d{1,3}(?:\.\d{1,3}){3})\s+"
     r"(?P<mac>[0-9a-f]{2}(?:-[0-9a-f]{2}){5})\s+(?P<kind>\w+)\s*$",
     re.IGNORECASE,
 )
+logger = logging.getLogger(__name__)
 
 
 def utc_now() -> str:
@@ -86,6 +92,60 @@ def update_state(state: dict[str, Any], raw_status: str, config: MonitorConfig) 
     return state, None
 
 
+def update_endpoint_reachability(
+    state: dict[str, Any],
+    endpoint: str,
+    reachable: bool,
+    failure_threshold: int,
+    recovery_threshold: int,
+) -> bool | None:
+    key = f"{endpoint}_reachable"
+    failure_key = f"{endpoint}_probe_failures"
+    success_key = f"{endpoint}_probe_successes"
+    current = state.get(key)
+    if reachable:
+        state[failure_key] = 0
+        if current is True:
+            state[success_key] = 0
+        else:
+            state[success_key] = state.get(success_key, 0) + 1
+        if current is None or state[success_key] >= recovery_threshold:
+            state[key] = True
+            state[success_key] = 0
+    else:
+        state[success_key] = 0
+        if current is False:
+            state[failure_key] = 0
+        else:
+            state[failure_key] = state.get(failure_key, 0) + 1
+            if state[failure_key] >= failure_threshold:
+                state[key] = False
+                state[failure_key] = 0
+    return state.get(key)
+
+
+def classify_probe_status(
+    gateway_reachable: bool,
+    target_reachable: bool,
+    application_ok: bool | None,
+    gateway_latency_ms: float | None,
+    target_latency_ms: float | None,
+    latency_warning_ms: float,
+) -> str:
+    if not gateway_reachable:
+        return "gateway_down"
+    if not target_reachable:
+        return "upstream_down"
+    if application_ok is False:
+        return "application_down"
+    if any(
+        latency is not None and latency > latency_warning_ms
+        for latency in (gateway_latency_ms, target_latency_ms)
+    ):
+        return "degraded"
+    return "online"
+
+
 def parse_ping_latency(output: str) -> float | None:
     match = PING_LATENCY_RE.search(output)
     if not match:
@@ -94,6 +154,20 @@ def parse_ping_latency(output: str) -> float | None:
     if match.group("under") and value == 1:
         return 0.5
     return value
+
+
+def parse_ping_failure(output: str) -> dict[str, str | None]:
+    unreachable = PING_UNREACHABLE_RE.search(output)
+    if unreachable:
+        return {
+            "failure_reason": "destination_unreachable",
+            "responder": unreachable.group("responder"),
+        }
+    if re.search(r"\bRequest timed out\b", output, re.IGNORECASE):
+        return {"failure_reason": "timeout", "responder": None}
+    if re.search(r"\bGeneral failure\b", output, re.IGNORECASE):
+        return {"failure_reason": "local_network_error", "responder": None}
+    return {"failure_reason": "no_response", "responder": None}
 
 
 async def ping(host: str, timeout_ms: int, source_ip: str | None = None) -> dict[str, Any]:
@@ -110,18 +184,27 @@ async def ping(host: str, timeout_ms: int, source_ip: str | None = None) -> dict
             ),
             timeout=timeout_ms / 1000 + 1.0,
         )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_ms / 1000 + 1.0)
-        output = stdout.decode(errors="replace")
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_ms / 1000 + 1.0)
+        output = (stdout + b"\n" + stderr).decode(errors="replace")
         reachable = process.returncode == 0
         latency = parse_ping_latency(output) if reachable else None
-        return {"reachable": reachable, "latency_ms": latency}
+        result = {"reachable": reachable, "latency_ms": latency}
+        if not reachable:
+            result.update(parse_ping_failure(output))
+        return result
     except asyncio.CancelledError:
         if process and process.returncode is None:
             process.kill()
             await process.communicate()
         raise
     except (OSError, asyncio.TimeoutError, ValueError):
-        return {"reachable": False, "latency_ms": None}
+        if process and process.returncode is None:
+            process.kill()
+            await process.communicate()
+        return {
+            "reachable": False, "latency_ms": None,
+            "failure_reason": "probe_error", "responder": None,
+        }
 
 
 async def tcp_check(host: str, port: int, timeout_ms: int, source_ip: str | None = None) -> bool:
@@ -400,7 +483,11 @@ class MonitorEngine:
             reason = incident["detail"].lower().replace(" ", "_")
         return {"status": status if status != "unknown" else "unknown", "reason": reason,
                 "failure_count": 0, "success_count": 0,
-                "loss_window": deque(maxlen=20),
+                "loss_window": deque(maxlen=20), "gateway_loss_window": deque(maxlen=20),
+                "gateway_reachable": bool(previous[-1]["gateway_reachable"]) if previous and previous[-1]["gateway_reachable"] is not None else None,
+                "target_reachable": bool(previous[-1]["target_reachable"]) if previous and previous[-1]["target_reachable"] is not None else None,
+                "gateway_probe_failures": 0, "gateway_probe_successes": 0,
+                "target_probe_failures": 0, "target_probe_successes": 0,
                 "incident_id": incident["id"] if incident else None,
                 "down_started_at": started_at,
                 "last_down_alert_at": latest_reminder or started_at}
@@ -417,15 +504,30 @@ class MonitorEngine:
         self.tasks.clear()
 
     async def reconfigure(self, monitors: list[MonitorConfig]) -> None:
-        for task in self.tasks.values():
-            task.cancel()
-        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
-        self.tasks.clear()
-        self.monitors = {monitor.id: monitor for monitor in monitors}
-        self.state = {key: self.state.get(key, self._initial_state(value)) for key, value in self.monitors.items()}
+        updated_monitors = {monitor.id: monitor for monitor in monitors}
+        changed_ids = {
+            monitor_id for monitor_id in self.tasks
+            if monitor_id not in updated_monitors
+            or self.monitors.get(monitor_id) != updated_monitors[monitor_id]
+            or not updated_monitors[monitor_id].enabled
+        }
+        for monitor_id in changed_ids:
+            self.tasks[monitor_id].cancel()
+        await asyncio.gather(
+            *(self.tasks[monitor_id] for monitor_id in changed_ids),
+            return_exceptions=True,
+        )
+        for monitor_id in changed_ids:
+            self.tasks.pop(monitor_id, None)
+            self.bandwidth_previous.pop(monitor_id, None)
+        self.monitors = updated_monitors
+        self.state = {
+            key: self.state[key] if key in self.state else self._initial_state(value)
+            for key, value in self.monitors.items()
+        }
         if self.running:
             for monitor in self.monitors.values():
-                if monitor.enabled:
+                if monitor.enabled and monitor.id not in self.tasks:
                     self.tasks[monitor.id] = asyncio.create_task(self._run_monitor(monitor), name=f"monitor-{monitor.id}")
 
     def snapshot(self) -> dict[str, Any]:
@@ -438,6 +540,9 @@ class MonitorEngine:
             state = self.state.get(monitor.id, {})
             samples = self.store.recent_samples(monitor.id)
             latest = samples[-1] if samples else None
+            uptime_pct, uptime_coverage_pct = self.store.daily_uptime_metrics(
+                monitor.id, day_start, now, max_gap_seconds=monitor.interval_seconds * 2,
+            )
             visible_status = "disabled" if not monitor.enabled else (
                 state.get("reason") if state.get("status") == "down" else state.get("status", "unknown")
             )
@@ -447,21 +552,29 @@ class MonitorEngine:
                 "failure_count": state.get("failure_count", 0),
                 "last_check": latest.get("checked_at") if latest else None,
                 "gateway_reachable": (
-                    bool(latest["gateway_reachable"])
-                    if latest and latest.get("gateway_reachable") is not None
-                    else None
+                    state.get("gateway_reachable", bool(latest["gateway_reachable"]) if latest and latest.get("gateway_reachable") is not None else None)
                 ),
                 "target_reachable": (
-                    bool(latest["target_reachable"])
-                    if latest and latest.get("target_reachable") is not None
-                    else None
+                    state.get("target_reachable", bool(latest["target_reachable"]) if latest and latest.get("target_reachable") is not None else None)
                 ),
                 "gateway_latency_ms": latest.get("gateway_latency_ms") if latest else None,
                 "latency_ms": latest.get("latency_ms") if latest else None,
                 "packet_loss_pct": latest.get("packet_loss_pct") if latest else None,
+                "gateway_packet_loss_pct": latest.get("gateway_packet_loss_pct") if latest else None,
+                "target_packet_loss_pct": latest.get("target_packet_loss_pct", latest.get("packet_loss_pct")) if latest else None,
+                "probe_diagnostics": state.get("probe_diagnostics", {
+                    "gateway_failure_reason": latest.get("gateway_failure_reason") if latest else None,
+                    "gateway_responder": latest.get("gateway_responder") if latest else None,
+                    "target_failure_reason": latest.get("target_failure_reason") if latest else None,
+                    "target_responder": latest.get("target_responder") if latest else None,
+                    "tcp_reachable": latest.get("tcp_reachable") if latest else None,
+                    "http_reachable": latest.get("http_reachable") if latest else None,
+                }),
+                "last_probe_error": state.get("last_probe_error"),
                 "rx_bps": latest.get("rx_bps") if latest else None,
                 "tx_bps": latest.get("tx_bps") if latest else None,
-                "uptime_pct_24h": self.store.daily_uptime_pct(monitor.id, day_start, now),
+                "uptime_pct_24h": uptime_pct,
+                "uptime_coverage_pct": uptime_coverage_pct,
                 "route_strategy": "source-address" if monitor.source_ip else "windows-default-route",
                 "connected_clients": state.get("connected_clients", {"count": None, "source": "awaiting-sample", "endpoint": monitor.gateway_ip}),
                 "history": samples,
@@ -477,27 +590,43 @@ class MonitorEngine:
                     ping(monitor.gateway_ip, monitor.timeout_ms, monitor.source_ip),
                     ping(monitor.target, monitor.timeout_ms, monitor.source_ip),
                 )
-                application_ok: bool | None = None
+                tcp_reachable: bool | None = None
+                http_reachable: bool | None = None
                 if monitor.tcp_port:
-                    application_ok = await tcp_check(monitor.target, monitor.tcp_port, monitor.timeout_ms, monitor.source_ip)
+                    tcp_reachable = await tcp_check(monitor.target, monitor.tcp_port, monitor.timeout_ms, monitor.source_ip)
                 if monitor.http_url:
-                    application_ok = await http_check(monitor.http_url, monitor.timeout_ms, monitor.source_ip)
-                if not gateway["reachable"]:
-                    raw_status = "gateway_down"
-                elif not target["reachable"]:
-                    raw_status = "upstream_down"
-                elif application_ok is False:
-                    raw_status = "application_down"
-                elif target["latency_ms"] is not None and target["latency_ms"] > monitor.latency_warning_ms:
-                    raw_status = "degraded"
-                else:
-                    raw_status = "online"
+                    http_reachable = await http_check(monitor.http_url, monitor.timeout_ms, monitor.source_ip)
+                application_checks = [
+                    result for result in (tcp_reachable, http_reachable) if result is not None
+                ]
+                application_ok = all(application_checks) if application_checks else None
+                raw_status = classify_probe_status(
+                    gateway["reachable"], target["reachable"], application_ok,
+                    gateway["latency_ms"], target["latency_ms"], monitor.latency_warning_ms,
+                )
+                update_endpoint_reachability(
+                    state, "gateway", gateway["reachable"],
+                    monitor.failure_threshold, monitor.recovery_threshold,
+                )
+                update_endpoint_reachability(
+                    state, "target", target["reachable"],
+                    monitor.failure_threshold, monitor.recovery_threshold,
+                )
+                state["probe_diagnostics"] = {
+                    "gateway_failure_reason": gateway.get("failure_reason"),
+                    "gateway_responder": gateway.get("responder"),
+                    "target_failure_reason": target.get("failure_reason"),
+                    "target_responder": target.get("responder"),
+                    "tcp_reachable": tcp_reachable,
+                    "http_reachable": http_reachable,
+                }
 
-                loss_window = state["loss_window"]
-                loss_window.append(0 if target["reachable"] else 100)
-                loss = sum(loss_window) / len(loss_window)
-                if raw_status == "online" and loss >= monitor.packet_loss_warning_pct and loss > 0:
-                    raw_status = "degraded"
+                gateway_loss_window = state["gateway_loss_window"]
+                gateway_loss_window.append(0 if gateway["reachable"] else 100)
+                gateway_loss = sum(gateway_loss_window) / len(gateway_loss_window)
+                target_loss_window = state["loss_window"]
+                target_loss_window.append(0 if target["reachable"] else 100)
+                target_loss = sum(target_loss_window) / len(target_loss_window)
                 counters = await snmp_counters(monitor) if monitor.throughput_enabled else None
                 counter_source = "snmp"
                 if counters is None and monitor.throughput_enabled:
@@ -513,10 +642,10 @@ class MonitorEngine:
                         rx_bps = bandwidth_delta(prior_rx, counters[0], now - prior_at, counter_bits)
                         tx_bps = bandwidth_delta(prior_tx, counters[1], now - prior_at, counter_bits)
                     self.bandwidth_previous[monitor.id] = (counters[0], counters[1], now, counter_source)
-                if monitor.snmp.client_discovery_enabled:
-                    now = time.monotonic()
-                    last_scan = state.get("connected_clients_scan_at", 0.0)
-                    if now - last_scan >= 60 or "connected_clients" not in state:
+                now = time.monotonic()
+                last_scan = state.get("connected_clients_scan_at", 0.0)
+                if now - last_scan >= 60 or "connected_clients" not in state:
+                    if monitor.snmp.client_discovery_enabled:
                         client_data = await snmp_connected_clients(monitor)
                         if client_data is None:
                             client_endpoint = monitor.gateway_ip
@@ -524,15 +653,14 @@ class MonitorEngine:
                             if client_data["count"] is None:
                                 client_endpoint = monitor.target
                                 client_data = await asyncio.to_thread(connected_clients, client_endpoint, monitor.source_ip)
-                        state["connected_clients"] = client_data
-                        state["connected_clients_scan_at"] = time.monotonic()
-                else:
-                    client_endpoint = monitor.gateway_ip
-                    client_data = await asyncio.to_thread(connected_clients, client_endpoint, monitor.source_ip)
-                    if client_data["count"] is None:
-                        client_endpoint = monitor.target
+                    else:
+                        client_endpoint = monitor.gateway_ip
                         client_data = await asyncio.to_thread(connected_clients, client_endpoint, monitor.source_ip)
+                        if client_data["count"] is None:
+                            client_endpoint = monitor.target
+                            client_data = await asyncio.to_thread(connected_clients, client_endpoint, monitor.source_ip)
                     state["connected_clients"] = client_data
+                    state["connected_clients_scan_at"] = time.monotonic()
 
                 state, transition = update_state(state, raw_status, monitor)
                 checked_at = utc_now()
@@ -543,13 +671,27 @@ class MonitorEngine:
                     "monitor_id": monitor.id, "checked_at": checked_at, "status": record_status,
                     "gateway_reachable": int(gateway["reachable"]), "target_reachable": int(target["reachable"]),
                     "gateway_latency_ms": gateway["latency_ms"], "latency_ms": target["latency_ms"],
-                    "packet_loss_pct": loss, "rx_bps": rx_bps, "tx_bps": tx_bps,
+                    "packet_loss_pct": target_loss,
+                    "gateway_packet_loss_pct": gateway_loss, "target_packet_loss_pct": target_loss,
+                    "gateway_failure_reason": gateway.get("failure_reason"),
+                    "gateway_responder": gateway.get("responder"),
+                    "target_failure_reason": target.get("failure_reason"),
+                    "target_responder": target.get("responder"),
+                    "tcp_reachable": None if tcp_reachable is None else int(tcp_reachable),
+                    "http_reachable": None if http_reachable is None else int(http_reachable),
+                    "rx_bps": rx_bps, "tx_bps": tx_bps,
                 }
+                state["last_probe_error"] = None
                 self.store.save_sample(sample)
                 if transition:
                     event = {
                         "monitor_id": monitor.id, "monitor_name": monitor.name, "occurred_at": checked_at,
-                        "kind": transition, "detail": raw_status.replace("_", " ").upper(),
+                        "kind": transition,
+                        "detail": {
+                            "gateway_down": "GATEWAY DOWN",
+                            "upstream_down": "TARGET DOWN",
+                            "application_down": "APPLICATION DOWN",
+                        }.get(raw_status, raw_status.replace("_", " ").upper()),
                     }
                     event["id"] = self.store.save_event(event)
                     if transition == "down":
@@ -579,6 +721,12 @@ class MonitorEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                await self.publish({"type": "engine_error", "monitor_id": monitor.id, "message": type(error).__name__})
+                state["last_probe_error"] = f"{type(error).__name__}: {error}"
+                logger.exception("Monitor check failed for %s", monitor.id)
+                await self.publish({
+                    "type": "engine_error",
+                    "monitor_id": monitor.id,
+                    "message": state["last_probe_error"],
+                })
             delay = max(0, monitor.interval_seconds - (time.monotonic() - started))
             await asyncio.sleep(delay)

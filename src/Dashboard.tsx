@@ -1,8 +1,9 @@
 // BEL Cyber Network Operations Status — primary operations dashboard surface.
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, ArrowDown, ArrowUp, AudioLines, Check, ChevronRight, CircleHelp, Clock3, Download, Gauge, LockKeyhole, LogOut, Maximize, Minimize, Monitor, Moon, Network, Plus, Radio, Router, Settings2, ShieldCheck, Signal, Sun, Upload, Wifi, WifiOff, X } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, AudioLines, Check, ChevronRight, Clock3, Download, Gauge, LockKeyhole, LogOut, Maximize, Minimize, Monitor, Moon, Network, Plus, Radio, Router, Settings2, ShieldCheck, Signal, Sun, Upload, Wifi, WifiOff, X } from 'lucide-react';
 import { api, websocketUrl } from './api';
 import { alertAudio } from './audioQueue';
+import { splitLatencySeries } from './chartGeometry';
 import type { DashboardData, EventItem, MonitorConfig, MonitorView, Sample } from './types';
 
 declare global {
@@ -11,7 +12,6 @@ declare global {
       isFullscreen: () => Promise<boolean>;
       toggleFullscreen: () => Promise<boolean>;
       focusWindow: () => Promise<boolean> | boolean;
-      raiseAlertAudio: () => Promise<boolean> | boolean;
       onFullscreenChange: (callback: (fullscreen: boolean) => void) => () => void;
     };
   }
@@ -20,7 +20,7 @@ declare global {
 const emptyData: DashboardData = { monitors: [], events: [], server_time: '' };
 type DisplayTheme = 'cybertech' | 'classic' | 'modern';
 type ModernColorMode = 'light' | 'dark';
-const statusLabels: Record<string, string> = { online: 'OPERATIONAL', degraded: 'DEGRADED', down: 'OFFLINE', gateway_down: 'GATEWAY DOWN', upstream_down: 'UPSTREAM LOST', application_down: 'APP FAILURE', unknown: 'AWAITING PROBE', disabled: 'DISABLED' };
+const statusLabels: Record<string, string> = { online: 'OPERATIONAL', degraded: 'DEGRADED', down: 'OFFLINE', gateway_down: 'GATEWAY NO REPLY', upstream_down: 'TARGET NO REPLY', application_down: 'APP FAILURE', unknown: 'AWAITING PROBE', disabled: 'DISABLED', stale: 'DATA STALE' };
 const bootSequence = [
   'BEL CORE INITIALIZATION',
   'SECURE KERNEL HANDSHAKE',
@@ -34,7 +34,7 @@ const bootSequence = [
 const bootAudioFiles = ['/START-ENGLISH-Futuristic-Alert.mp3', '/START-HINDI-Futuristic-Alert.mp3'];
 const maxAlertAudioDurationSeconds = 60;
 
-function stamp(value: string | null | undefined) { return value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : '--:--:--'; }
+function stamp(value: string | null | undefined) { return value ? new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(value)) : '--:--:--'; }
 function incidentDate(value: string | null | undefined) { return value ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(value)).toUpperCase() : '-- --- ----'; }
 function incidentStamp(value: string | null | undefined) { return value ? new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(new Date(value)) : '--:--:--'; }
 function elapsed(value: number) {
@@ -49,7 +49,11 @@ function elapsed(value: number) {
   return `${seconds}s`;
 }
 function rate(value: number | null) { if (value === null) return 'N/A'; if (value < 1_000) return `${value.toFixed(0)} bps`; if (value < 1_000_000) return `${(value / 1_000).toFixed(1)} Kbps`; return `${(value / 1_000_000).toFixed(1)} Mbps`; }
-function latency(value: number | null) { return value === null ? '---' : value < 1 ? '<1 ms' : `${value.toFixed(1)} ms`; }
+function latency(value: number | null) {
+  if (value === null) return '---';
+  const safeValue = Math.max(1, value);
+  return `${safeValue.toFixed(safeValue < 10 ? 1 : 0)} ms`;
+}
 function bytesUsedTotal(used: number | null | undefined, total: number | null | undefined) {
   if (used == null || total == null) return 'N/A';
   const gib = 1024 ** 3;
@@ -66,11 +70,10 @@ function uptimeTone(value: number | null) {
   if (value <= 65) return 'metric-warn';
   return 'metric-good';
 }
-function lossTone(value: number | null) {
+function lossTone(value: number | null, warning: number) {
   if (value === null) return 'metric-wait';
-  if (value <= 35) return 'metric-good';
-  if (value <= 65) return 'metric-warn';
-  return 'metric-bad';
+  if (value <= warning) return 'metric-good';
+  return value >= warning * 2 ? 'metric-bad' : 'metric-warn';
 }
 function istDate() { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()); }
 function endpointState(value: boolean | number | null): 'signal-up' | 'signal-down' | 'signal-wait' {
@@ -81,20 +84,26 @@ function endpointLabel(value: boolean | number | null) {
   if (value === null) return 'NO SAMPLE';
   return value === false || value === 0 ? 'NO RESPONSE' : 'REACHABLE';
 }
+function probeFailureLabel(reason: string | null) {
+  if (reason === 'timeout') return 'REQUEST TIMED OUT';
+  if (reason === 'destination_unreachable') return 'DESTINATION HOST UNREACHABLE';
+  if (reason === 'local_network_error') return 'LOCAL NETWORK ERROR';
+  if (reason === 'probe_error') return 'PROBE COULD NOT RUN';
+  return reason ? 'NO RESPONSE' : '';
+}
+function monitorIsStale(monitor: MonitorView) {
+  if (!monitor.config.enabled || !monitor.last_check) return false;
+  const checkedAt = new Date(monitor.last_check).getTime();
+  if (!Number.isFinite(checkedAt)) return true;
+  const ageMs = Date.now() - checkedAt;
+  return ageMs < -60_000 || ageMs > Math.max(monitor.config.interval_seconds * 3000, monitor.config.timeout_ms * 2);
+}
 function maskEndpoint(value: string, masked: boolean) {
   if (!masked || !value) return value;
   const parts = value.split('.');
   if (parts.length === 4 && parts.every((part) => /^\d+$/.test(part))) return `${parts[0]}.${parts[1]}.***.***`;
   if (value.length <= 4) return '***';
   return `${value.slice(0, 3)}***`;
-}
-
-async function prepareAppAudio() {
-  try {
-    await window.belCyberNoc?.raiseAlertAudio?.();
-  } catch (error) {
-    console.error('Unable to raise Windows master volume before audio playback.', error);
-  }
 }
 
 async function audioDuration(file: File) {
@@ -137,7 +146,6 @@ export default function Dashboard() {
   } | null>(null);
   const [audioFiles, setAudioFiles] = useState<string[]>([]);
   const [editing, setEditing] = useState<MonitorConfig | null>(null);
-  const [clock, setClock] = useState(new Date());
   const [notice, setNotice] = useState('');
   const [audioAlert, setAudioAlert] = useState<{ kind: 'down' | 'recovered' | 'down-reminder'; monitorName: string; monitorType: string; source: 'audio' | 'silent' } | null>(null);
   const [showBootSequence, setShowBootSequence] = useState(true);
@@ -146,8 +154,7 @@ export default function Dashboard() {
   const [bootAudioSource] = useState(() => bootAudioFiles[Math.floor(Math.random() * bootAudioFiles.length)]);
   const [backendOfflineAlertShown, setBackendOfflineAlertShown] = useState(false);
   const [exportDates, setExportDates] = useState({ start: istDate(), end: istDate() });
-  const [sim, setSim] = useState(false);
-  const [simulationCycle, setSimulationCycle] = useState(0);
+  const [exportMonitorId, setExportMonitorId] = useState('');
   const [displayTheme, setDisplayTheme] = useState<DisplayTheme>(() => {
     const saved = window.localStorage.getItem('bel-cybernoc-theme');
     return saved === 'classic' || saved === 'modern' ? saved : 'cybertech';
@@ -240,7 +247,7 @@ export default function Dashboard() {
       audio.pause();
       setShowBootSequence(false);
     };
-    const startAudio = () => void prepareAppAudio().then(() => audio.play()).catch((error: unknown) => {
+    const startAudio = () => void audio.play().catch((error: unknown) => {
       if (!(error instanceof DOMException) || error.name !== 'NotAllowedError') console.error('Unable to play boot audio.', error);
     });
     const handleMetadata = () => {
@@ -260,8 +267,6 @@ export default function Dashboard() {
     };
   }, [showBootSequence]);
 
-  useEffect(() => alertAudio.setPlaybackPreparation(prepareAppAudio), []);
-
   useEffect(() => {
     if (window.belCyberNoc) alertAudio.unlock();
   }, []);
@@ -275,7 +280,8 @@ export default function Dashboard() {
         const monitorName = monitor?.name || playback.monitorId;
         const monitorType = monitor ? (monitor.custom_type || monitor.type.replace('_', ' ')).toUpperCase() : 'NETWORK DEVICE';
         setAudioAlert({ kind: playback.kind as 'down' | 'recovered' | 'down-reminder', monitorName, monitorType, source: 'audio' });
-        window.belCyberNoc?.focusWindow?.();
+      } else if (playback.phase === 'failed') {
+        showSilentAlert(playback.monitorId, playback.kind as 'down' | 'recovered' | 'down-reminder');
       } else {
         setAudioAlert((current) => current?.source === 'audio' ? null : current);
       }
@@ -285,11 +291,6 @@ export default function Dashboard() {
       if (silentAlertTimerRef.current !== null) window.clearTimeout(silentAlertTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    if (!audioAlert) return;
-    window.belCyberNoc?.focusWindow?.();
-  }, [audioAlert]);
 
   useEffect(() => {
     if (backend) {
@@ -302,7 +303,7 @@ export default function Dashboard() {
     const audio = backendOfflineAudioRef.current;
     if (audio) {
       audio.currentTime = 0;
-      void prepareAppAudio().then(() => audio.play()).catch((error: unknown) => {
+      void audio.play().catch((error: unknown) => {
         if (!(error instanceof DOMException) || error.name !== 'NotAllowedError') console.error('Unable to play backend offline audio.', error);
       });
     }
@@ -316,22 +317,36 @@ export default function Dashboard() {
       setLoginError('Your admin session expired. Please sign in again.');
     };
     window.addEventListener('bel-cybernoc-auth-expired', expireAdminSession);
-    const timer = window.setInterval(() => setClock(new Date()), 1000);
     const poll = async () => {
       try { const snapshot = await api<DashboardData>('/api/dashboard'); applyDashboardData(snapshot); setBackend(true); }
-      catch { setBackend(false); }
+      catch { if (wsRef.current?.readyState !== WebSocket.OPEN) setBackend(false); }
     };
     void poll();
     const poller = window.setInterval(poll, 6000);
     let socket: WebSocket;
     let reconnect: number;
+    let reconnectDelay = 1800;
+    let stableConnection: number;
+    let disposed = false;
     const connect = () => {
+      if (disposed) return;
       socket = new WebSocket(websocketUrl());
       wsRef.current = socket;
-      socket.onopen = () => setBackend(true);
+      socket.onopen = () => {
+        stableConnection = window.setTimeout(() => { reconnectDelay = 1800; }, 60000);
+        setBackend(true);
+      };
       socket.onmessage = (event) => {
         const message = JSON.parse(event.data);
         if (message.type === 'snapshot') applyDashboardData(message.data);
+        if (message.type === 'engine_error') {
+          setData((current) => ({
+            ...current,
+            monitors: current.monitors.map((monitor) => monitor.config.id === message.monitor_id
+              ? { ...monitor, last_probe_error: message.message }
+              : monitor),
+          }));
+        }
         if (message.type === 'event') {
           const item = message.event as EventItem;
           setData((current) => ({ ...current, events: [
@@ -365,11 +380,16 @@ export default function Dashboard() {
           } else showSilentAlert(reminder.monitor_id, 'down-reminder');
         }
       };
-      socket.onclose = () => { setBackend(false); reconnect = window.setTimeout(connect, 1800); };
+      socket.onclose = () => {
+        window.clearTimeout(stableConnection);
+        if (disposed) return;
+        reconnect = window.setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+      };
       socket.onerror = () => socket.close();
     };
     connect();
-    return () => { window.removeEventListener('bel-cybernoc-auth-expired', expireAdminSession); window.clearInterval(timer); window.clearInterval(poller); window.clearTimeout(reconnect); socket?.close(); };
+    return () => { disposed = true; window.removeEventListener('bel-cybernoc-auth-expired', expireAdminSession); window.clearInterval(poller); window.clearTimeout(reconnect); window.clearTimeout(stableConnection); socket?.close(); };
   }, []);
 
   useEffect(() => { if (adminToken) void api<{ files: string[] }>('/api/audio/files').then((result) => setAudioFiles(result.files)).catch(() => setAudioFiles([])); }, [adminToken]);
@@ -381,8 +401,20 @@ export default function Dashboard() {
   const activeCount = data.monitors.filter((item) => item.config.enabled).length;
   const minimumColumns = data.monitors.length <= 3 ? data.monitors.length : Math.ceil(data.monitors.length / 2);
   const monitorColumns = Math.min(4, data.monitors.length, Math.max(cardsPerRow, minimumColumns));
-  const problemMonitors = data.monitors.filter((item) => item.config.enabled && ['down', 'gateway_down', 'upstream_down', 'application_down'].includes(item.status));
+  const problemMonitors = data.monitors.filter((item) => item.config.enabled && (
+    ['down', 'gateway_down', 'upstream_down', 'application_down'].includes(item.status) || monitorIsStale(item)
+  ));
   const currentProblem = problemMonitors[0];
+  const monitorCards = useMemo(() => data.monitors.map((monitor, index) => (
+    <MonitorCard
+      key={monitor.config.id}
+      monitor={monitor}
+      index={index}
+      backendOnline={backend}
+      maskNetworkIps={maskedNetworkLines[monitor.config.id] === true}
+      onEdit={() => { setEditing(monitor.config); setDrawer(true); }}
+    />
+  )), [backend, data.monitors, maskedNetworkLines]);
   const incidentEvents = useMemo(() => data.events
     .filter((event) => event.kind === 'down')
     .sort((first, second) => new Date(second.occurred_at).getTime() - new Date(first.occurred_at).getTime())
@@ -460,7 +492,7 @@ export default function Dashboard() {
         if (!audio.duration || !Number.isFinite(audio.duration)) return;
         onProgress?.(Math.min(1, audio.currentTime / audio.duration));
       };
-      void prepareAppAudio().then(() => audio.play()).catch((error: unknown) => {
+      void audio.play().catch((error: unknown) => {
         if (!(error instanceof DOMException) || error.name !== 'NotAllowedError') console.error('Unable to play security audio.', error);
         cleanup();
       });
@@ -478,12 +510,16 @@ export default function Dashboard() {
   async function exportIncidents() {
     if (!adminToken) { setDrawer(true); setNotice('SIGN IN TO EXPORT INCIDENT LOGS'); return; }
     try {
-      const response = await fetch(`http://127.0.0.1:8000/api/admin/incidents/export?start=${exportDates.start}&end=${exportDates.end}`, { headers: { Authorization: `Bearer ${adminToken}` } });
+      const query = new URLSearchParams({ start: exportDates.start, end: exportDates.end });
+      if (exportMonitorId) query.set('monitor_id', exportMonitorId);
+      const response = await fetch(`http://127.0.0.1:8000/api/admin/incidents/export?${query}`, { headers: { Authorization: `Bearer ${adminToken}` } });
       if (!response.ok) throw new Error((await response.json().catch(() => null))?.detail || 'Export failed');
       const blob = await response.blob();
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
-      link.download = `cybernoc-incidents-${exportDates.start}-to-${exportDates.end}.csv`;
+      const monitorName = data.monitors.find((item) => item.config.id === exportMonitorId)?.config.name;
+      const monitorSuffix = monitorName ? `-${monitorName.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '')}` : '';
+      link.download = `cybernoc-incidents${monitorSuffix}-${exportDates.start}-to-${exportDates.end}.csv`;
       link.click();
       URL.revokeObjectURL(link.href);
     } catch (error) { setNotice(error instanceof Error ? error.message.toUpperCase() : 'EXPORT FAILED'); }
@@ -563,21 +599,6 @@ export default function Dashboard() {
     }
   }
 
-  function toggleSimulation() {
-    if (!sim) {
-      const monitor = data.monitors.find((item) => item.config.enabled);
-      if (monitor?.config.audio_down) alertAudio.enqueue({ monitorId: monitor.config.id, filename: monitor.config.audio_down, kind: 'down', eventId: `simulation-${simulationCycle}-down` });
-      else if (monitor) showSilentAlert(monitor.config.id, 'down');
-      setSim(true);
-      return;
-    }
-    const monitor = data.monitors.find((item) => item.config.enabled);
-    if (monitor?.config.audio_recovered) alertAudio.enqueue({ monitorId: monitor.config.id, filename: monitor.config.audio_recovered, kind: 'recovered', eventId: `simulation-${simulationCycle}-recovered` });
-    else if (monitor) showSilentAlert(monitor.config.id, 'recovered');
-    setSim(false);
-    setSimulationCycle((cycle) => cycle + 1);
-  }
-
   function setNetworkIpMask(monitorId: string, masked: boolean) {
     setMaskedNetworkLines((current) => {
       const next = { ...current, [monitorId]: masked };
@@ -602,7 +623,11 @@ export default function Dashboard() {
     window.localStorage.setItem('bel-cybernoc-modern-mode', next);
   }
 
-  return <main className={`screen theme-${displayTheme} ${displayTheme === 'modern' ? `modern-${modernColorMode}` : ''}`} onPointerDown={() => { alertAudio.unlock(); void bootAudioRef.current?.play().catch(() => undefined); void backendOfflineAudioRef.current?.play().catch(() => undefined); }}>
+  return <main className={`screen theme-${displayTheme} ${displayTheme === 'modern' ? `modern-${modernColorMode}` : ''}`} onPointerDown={() => {
+    alertAudio.unlock();
+    if (showBootSequence) void bootAudioRef.current?.play().catch(() => undefined);
+    if (!backend && backendOfflineAlertShown) void backendOfflineAudioRef.current?.play().catch(() => undefined);
+  }}>
     <div className="scene-grid" aria-hidden="true" /><div className="scene-scan" aria-hidden="true" />
     {showBootSequence && <div className="boot-sequence" role="status" aria-live="polite">
       <audio ref={bootAudioRef} src={bootAudioSource} preload="auto" />
@@ -670,27 +695,25 @@ export default function Dashboard() {
     <header className="topbar">
       <div className="brand"><img className="brand-logo" src="/bel.ico" alt="BEL" /><div><div className="brand-name">BEL <span>IS&MS Network Operations Status</span></div><div className="brand-sub">BHARAT ELECTRONICS LIMITED <i>///</i> KOTDWARA</div></div><Network className="brand-end-icon" size={21} strokeWidth={1.8} aria-hidden="true" /></div>
       <div className="top-center"><span className={`live-pip ${backend ? 'is-live' : ''}`} />{backend ? 'TELEMETRY LINK ACTIVE' : 'BACKEND DISCONNECTED'}<b>·</b><span>LOCAL / LOOPBACK</span></div>
-      <div className="top-actions"><div className="clock"><strong>{clock.toLocaleTimeString([], { hour12: false })}</strong><span>{clock.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase()}</span></div>{displayTheme === 'modern' && <button className="icon-button color-mode-button is-modern-mode" title={`Switch to ${modernColorMode === 'light' ? 'dark' : 'light'} mode`} aria-label={`Switch to ${modernColorMode === 'light' ? 'dark' : 'light'} mode`} onClick={toggleModernColorMode}>{modernColorMode === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button>}<button className="icon-button" title={fullScreen ? 'Exit full screen' : 'Enter full screen'} aria-label={fullScreen ? 'Exit full screen' : 'Enter full screen'} onClick={() => { if (window.belCyberNoc) void window.belCyberNoc.toggleFullscreen(); else if (document.fullscreenElement) void document.exitFullscreen(); else void document.documentElement.requestFullscreen?.(); }}>{fullScreen ? <Minimize size={18} /> : <Maximize size={18} />}</button><button className="icon-button" title="Monitor configuration" onClick={() => setDrawer(true)}><Settings2 size={19} /></button></div>
+      <div className="top-actions"><LocalClock />{displayTheme === 'modern' && <button className="icon-button color-mode-button is-modern-mode" title={`Switch to ${modernColorMode === 'light' ? 'dark' : 'light'} mode`} aria-label={`Switch to ${modernColorMode === 'light' ? 'dark' : 'light'} mode`} onClick={toggleModernColorMode}>{modernColorMode === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button>}<button className="icon-button" title={fullScreen ? 'Exit full screen' : 'Enter full screen'} aria-label={fullScreen ? 'Exit full screen' : 'Enter full screen'} onClick={() => { if (window.belCyberNoc) void window.belCyberNoc.toggleFullscreen(); else if (document.fullscreenElement) void document.exitFullscreen(); else void document.documentElement.requestFullscreen?.(); }}>{fullScreen ? <Minimize size={18} /> : <Maximize size={18} />}</button><button className="icon-button" title="Monitor configuration" onClick={() => setDrawer(true)}><Settings2 size={19} /></button></div>
     </header>
 
-    {(sim || currentProblem) && <div className={`alert-ribbon ${sim ? 'simulated' : ''}`}><AlertTriangle size={19} /><strong>{sim ? 'SIMULATED INCIDENT' : 'NETWORK INCIDENT'}</strong><span>{sim ? 'PREVIEW ONLY — SIMULATED LINE FAILURE' : currentProblem ? `${currentProblem.config.name} — ${statusLabels[currentProblem.status] || currentProblem.status.toUpperCase()}${problemMonitors.length > 1 ? ` (+${problemMonitors.length - 1})` : ''}` : ''}</span><span className="ribbon-time">{sim ? 'NOT LIVE' : currentProblem?.last_check ? stamp(currentProblem.last_check) : 'INVESTIGATING'}</span></div>}
+    {currentProblem && <div className="alert-ribbon"><AlertTriangle size={19} /><strong>NETWORK INCIDENT</strong><span>{`${currentProblem.config.name} — ${statusLabels[monitorIsStale(currentProblem) ? 'stale' : currentProblem.status] || currentProblem.status.toUpperCase()}${problemMonitors.length > 1 ? ` (+${problemMonitors.length - 1})` : ''}`}</span><span className="ribbon-time">{currentProblem.last_check ? stamp(currentProblem.last_check) : 'INVESTIGATING'}</span></div>}
 
     <section className="summary-strip">
-      <Metric icon={<Radio />} label="SERVER ACTIVE" value={`${activeCount.toString().padStart(2, '0')} / ${data.monitors.length.toString().padStart(2, '0')}`} tone="cyan" /><Metric icon={<Activity />} label="NETWORK STATE" value={problemMonitors.length ? 'ATTENTION' : backend ? 'NOMINAL' : 'NO LINK'} tone={problemMonitors.length ? 'red' : backend ? 'green' : 'amber'} /><Metric icon={<ShieldCheck />} label="LIVE INCIDENTS" value={String(problemMonitors.length).padStart(2, '0')} tone={problemMonitors.length ? 'red' : 'green'} /><Metric icon={<Gauge />} label="PROBE ENGINE" value={backend ? 'RUNNING' : 'OFFLINE'} tone={backend ? 'green' : 'red'} /><div className="summary-right local-time-display"><span className="micro-label">LOCAL SYSTEM TIME <i>IST</i></span><strong>{clock.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}</strong></div>
+      <Metric icon={<Radio />} label="MONITORS ENABLED" value={`${activeCount.toString().padStart(2, '0')} / ${data.monitors.length.toString().padStart(2, '0')}`} tone="cyan" /><Metric icon={<Activity />} label="NETWORK STATE" value={problemMonitors.length ? 'ATTENTION' : backend ? 'NOMINAL' : 'NO LINK'} tone={problemMonitors.length ? 'red' : backend ? 'green' : 'amber'} /><Metric icon={<ShieldCheck />} label="LIVE INCIDENTS" value={String(problemMonitors.length).padStart(2, '0')} tone={problemMonitors.length ? 'red' : 'green'} /><Metric icon={<Gauge />} label="PROBE ENGINE" value={backend ? 'RUNNING' : 'OFFLINE'} tone={backend ? 'green' : 'red'} /><div className="summary-right local-time-display"><span className="micro-label">LOCAL SYSTEM TIME <i>IST</i></span><IstClock /></div>
       </section>
-
-    {sim && <div className="simulation-banner"><CircleHelp size={15} /> SIMULATION PREVIEW ACTIVE — not live telemetry. Clear this preview to return to measured data.<button onClick={() => setSim(false)}>EXIT PREVIEW <X size={13} /></button></div>}
 
     <section className="section-heading"><div><span className="section-index">01</span><h1>LINE STATUS</h1><span className="section-caption">LIVE REACHABILITY <i>·</i> ROUTE-AWARE PROBES</span></div><div className="section-tools"><span className="refresh-mark"><span /> PROBE WINDOW 20 S</span></div></section>
 
-    {data.monitors.length === 0 ? <div className="empty-state"><Router size={29} /><strong>NO MONITORS CONFIGURED</strong><span>Open monitor configuration to add your first network line.</span><button onClick={() => setDrawer(true)}>OPEN CONFIGURATION <ChevronRight size={14} /></button></div> : <section className="monitor-grid" data-columns={monitorColumns}>{data.monitors.map((monitor, index) => <MonitorCard key={monitor.config.id} monitor={monitor} index={index} simulated={sim} maskNetworkIps={maskedNetworkLines[monitor.config.id] === true} onEdit={() => { setEditing(monitor.config); setDrawer(true); }} />)}</section>}
+    {data.monitors.length === 0 ? <div className="empty-state"><Router size={29} /><strong>NO MONITORS CONFIGURED</strong><span>Open monitor configuration to add your first network line.</span><button onClick={() => setDrawer(true)}>OPEN CONFIGURATION <ChevronRight size={14} /></button></div> : <section className="monitor-grid" data-columns={monitorColumns}>{monitorCards}</section>}
 
     <section className="lower-grid"><div className="panel events-panel"><PanelTitle index="02" title="INCIDENT TIMELINE" right={<span className="micro-live"><span /> LAST OUTAGES</span>} />{incidentEvents.length ? <div className="event-list"><div className="event-header"><span /> <span>MONITOR / LINE</span><span>STATE</span><span>DATE</span><span>DOWN TIME</span><span>UP TIME</span><span>DURATION</span></div>{incidentEvents.map((event) => {
       const currentDown = data.monitors.some((item) => item.config.id === event.monitor_id && item.config.enabled && ['down', 'gateway_down', 'upstream_down', 'application_down'].includes(item.status));
       const start = event.occurred_at;
       const end = event.resolved_at;
       const ongoing = !end && currentDown;
-      const durationMs = end || ongoing ? new Date(ongoing ? clock : end!).getTime() - new Date(start).getTime() : null;
+      const durationMs = end || ongoing ? new Date(ongoing ? Date.now() : end!).getTime() - new Date(start).getTime() : null;
       const duration = end || ongoing
         ? elapsed(durationMs!)
         : 'DURATION UNKNOWN';
@@ -736,8 +759,7 @@ export default function Dashboard() {
                 <button type="button" className={displayTheme === 'modern' ? 'selected' : ''} aria-pressed={displayTheme === 'modern'} onClick={() => chooseDisplayTheme('modern')}>MODERN</button>
               </div>
             </div>
-            <button type="button" className={`simulation-toggle drawer-simulation ${sim ? 'selected' : ''}`} onClick={() => { toggleSimulation(); setDrawer(false); }}><Activity size={14} /> {sim ? 'END SIMULATION' : 'SIMULATION PREVIEW'}</button>
-            <div className="export-settings"><div className="form-section-title">INCIDENT LOG EXPORT <span className="optional">IST · 12-HOUR FORMAT</span></div><div className="export-dates"><label>FROM<input type="date" value={exportDates.start} onChange={(event) => setExportDates((current) => ({ ...current, start: event.target.value }))} /></label><label>TO<input type="date" value={exportDates.end} onChange={(event) => setExportDates((current) => ({ ...current, end: event.target.value }))} /></label></div><button type="button" className="add-monitor export-button" onClick={() => void exportIncidents()}><Download size={14} /> EXPORT EXCEL CSV</button></div>
+            <div className="export-settings"><div className="form-section-title">INCIDENT LOG EXPORT <span className="optional">IST · 12-HOUR FORMAT</span></div><label className="export-monitor-select">LINE<select value={exportMonitorId} onChange={(event) => setExportMonitorId(event.target.value)}><option value="">ALL LINES</option>{data.monitors.map((item) => <option key={item.config.id} value={item.config.id}>{item.config.name}</option>)}</select></label><div className="export-dates"><label>FROM<input type="date" value={exportDates.start} onChange={(event) => setExportDates((current) => ({ ...current, start: event.target.value }))} /></label><label>TO<input type="date" value={exportDates.end} onChange={(event) => setExportDates((current) => ({ ...current, end: event.target.value }))} /></label></div><button type="button" className="add-monitor export-button" onClick={() => void exportIncidents()}><Download size={14} /> EXPORT EXCEL CSV</button></div>
           </div>
           <div className="drawer-toolbar">
             <span>{data.monitors.length} / 8 CONFIGURED LINES</span>
@@ -759,7 +781,7 @@ export default function Dashboard() {
           {editing && <MonitorForm key={editing.id} value={editing} files={audioFiles} maskNetworkIps={maskedNetworkLines[editing.id] === true} onMaskNetworkIpsChange={(masked) => setNetworkIpMask(editing.id, masked)} onChange={setEditing} onSubmit={saveMonitor} onRemove={() => removeMonitor(editing.id, editing.name)} isNew={!data.monitors.some((item) => item.config.id === editing.id)} onTestAudio={(filename) => void alertAudio.test(filename, adminToken).catch((error) => setNotice(error.message.toUpperCase()))} onUploadAudio={uploadAudioFile} />}
         </> : <form className="login-box" onSubmit={signIn}>
           <LockKeyhole size={22} /><h3>ADMIN AUTHENTICATION</h3>
-          <p>Configuration changes require the local admin password from the backend data folder.</p>
+          <p>Configuration changes require the local admin password. Desktop: %APPDATA%\BEL CyberNOC\data\admin.password. Browser: data\admin.password.</p>
           <label>ADMIN PASSWORD<input type="password" autoComplete="current-password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} required disabled={loginLockedUntil > Date.now()} /></label>
           {loginError && <div className="form-error">{loginError}</div>}
           <button className="save-button" disabled={loginLockedUntil > Date.now()}>{loginLockedUntil > Date.now() ? `LOCKED ${cooldownSeconds}s` : 'UNLOCK CONFIGURATION'} <ChevronRight size={15} /></button>
@@ -791,7 +813,7 @@ function AboutCard() {
           <span className="section-index">SYS / ABOUT</span>
           <h3>BEL CYBERNOC</h3>
         </div>
-        <div className="about-badge">v1.0.0</div>
+        <div className="about-badge">v1.0.7</div>
       </div>
       <p className="about-kicker">WINDOWS NETWORK OPERATIONS PLATFORM</p>
       <div className="about-hero">
@@ -840,6 +862,25 @@ function AboutCard() {
 
 function Metric({ icon, label, value, tone }: { icon: React.ReactNode; label: string; value: string; tone: string }) { return <div className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong className={tone}>{value}</strong></div></div>; }
 function PanelTitle({ index, title, right }: { index: string; title: string; right?: React.ReactNode }) { return <div className="panel-title"><div><span>{index}</span><h2>{title}</h2></div>{right}</div>; }
+
+const LocalClock = memo(function LocalClock() {
+  const [clock, setClock] = useState(new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(new Date()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <div className="clock"><strong>{clock.toLocaleTimeString([], { hour12: false })}</strong><span>{clock.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase()}</span></div>;
+});
+
+const IstClock = memo(function IstClock() {
+  const [clock, setClock] = useState(new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(new Date()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <strong>{clock.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}</strong>;
+});
+
 function ResourceMeter({ label, value, percent }: { label: string; value: string; percent: number | null }) {
   const width = percent === null ? 0 : Math.min(100, Math.max(0, percent));
   return <div className="host-resource">
@@ -848,50 +889,84 @@ function ResourceMeter({ label, value, percent }: { label: string; value: string
   </div>;
 }
 
-function MonitorCard({ monitor, index, simulated, maskNetworkIps, onEdit }: { monitor: MonitorView; index: number; simulated: boolean; maskNetworkIps: boolean; onEdit: () => void }) {
+const MonitorCard = memo(function MonitorCard({ monitor, index, backendOnline, maskNetworkIps, onEdit }: { monitor: MonitorView; index: number; backendOnline: boolean; maskNetworkIps: boolean; onEdit: () => void }) {
   const { config } = monitor;
-  const previewStatus = simulated && index === 0 ? 'down' : simulated && index === 1 ? 'degraded' : monitor.status;
-  const stateClass = simulated && index < 2 ? previewStatus : !config.enabled ? 'disabled' : previewStatus;
+  const previewStatus = monitor.status;
+  const stale = config.enabled && (!backendOnline || monitorIsStale(monitor));
+  const stateClass = !config.enabled ? 'disabled' : stale ? 'stale' : previewStatus;
   const lineDown = ['down', 'gateway_down', 'upstream_down', 'application_down'].includes(stateClass);
+  const gatewayReachability = stale ? null : monitor.gateway_reachable;
+  const targetReachability = stale ? null : monitor.target_reachable;
   const clientSourceLabel = monitor.connected_clients.source === 'snmp' ? 'SNMP-observed' : 'ARP-observed';
   const displayUptime = monitor.uptime_pct_24h;
-  const displayLoss = monitor.packet_loss_pct;
+  const diagnostics = monitor.probe_diagnostics;
+  const probeDetails = [
+    diagnostics?.gateway_failure_reason
+      ? `GATEWAY: ${probeFailureLabel(diagnostics.gateway_failure_reason)}${diagnostics.gateway_responder ? ` (REPLY FROM ${diagnostics.gateway_responder})` : ''}`
+      : '',
+    diagnostics?.target_failure_reason
+      ? `TARGET: ${probeFailureLabel(diagnostics.target_failure_reason)}${diagnostics.target_responder ? ` (REPLY FROM ${diagnostics.target_responder})` : ''}`
+      : '',
+    config.tcp_port
+      ? `TCP ${config.tcp_port}: ${diagnostics?.tcp_reachable == null ? 'WAITING' : diagnostics.tcp_reachable ? 'OK' : 'FAILED'}`
+      : '',
+    config.http_url
+      ? `HTTP: ${diagnostics?.http_reachable == null ? 'WAITING' : diagnostics.http_reachable ? 'OK' : 'FAILED'}`
+      : '',
+    stale ? `DATA STALE${monitor.last_check ? ` · LAST CHECK ${stamp(monitor.last_check)}` : ''}` : '',
+    monitor.last_probe_error ? `ENGINE ERROR: ${monitor.last_probe_error}` : '',
+  ].filter(Boolean);
+  const gatewayHistory = monitor.history.slice(-20).filter((sample) => sample.gateway_reachable != null);
+  const displayGatewayLoss = monitor.gateway_packet_loss_pct ?? (gatewayHistory.length
+    ? gatewayHistory.filter((sample) => sample.gateway_reachable === false || sample.gateway_reachable === 0).length / gatewayHistory.length * 100
+    : monitor.gateway_reachable == null ? null : monitor.gateway_reachable ? 0 : 100);
+  const displayTargetLoss = monitor.target_packet_loss_pct ?? monitor.packet_loss_pct;
   const history = monitor.history.slice(-32);
   return <article className={`monitor-card state-${stateClass}`}>
     <div className="card-accent" />    <div className="card-head"><div className="card-name"><span className="line-number">LN-{String(index + 1).padStart(2, '0')}</span><div className="card-title-group"><div className="card-title-row"><h2>{config.name}</h2>{config.active_nodes_visible && <div className={`card-client-count ${monitor.status}`} title={`${clientSourceLabel} active nodes: ${monitor.connected_clients.count ?? 'unavailable'}`} aria-label={`${clientSourceLabel} active nodes: ${monitor.connected_clients.count ?? 'unavailable'}`}><i className="active-node-pulse" /><Monitor size={15} /><strong>{monitor.connected_clients.count ?? '--'}</strong></div>}</div><span className="card-type">{(config.custom_type || config.type.replace('_', ' ')).toUpperCase()}</span></div></div><div className={`state-badge ${stateClass}`}><span />{statusLabels[stateClass] || stateClass.toUpperCase()}</div><button className="card-settings" onClick={onEdit} title="Edit monitor"><Settings2 size={16} /></button></div>
-    <div className="endpoint-row"><div><span>GATEWAY <Signal className={`network-icon ${endpointState(monitor.gateway_reachable)}`} size={13} /></span><strong>{maskEndpoint(config.gateway_ip, maskNetworkIps) || 'NOT CONFIGURED'}</strong><small className={endpointState(monitor.gateway_reachable) === 'signal-down' ? 'bad-text' : ''}>{endpointLabel(monitor.gateway_reachable)}</small></div><div className="endpoint-link"><span /></div><div><span>REMOTE TARGET <Signal className={`network-icon ${endpointState(monitor.target_reachable)}`} size={13} /></span><strong>{maskEndpoint(config.target, maskNetworkIps) || 'NOT CONFIGURED'}</strong><small className={endpointState(monitor.target_reachable) === 'signal-down' ? 'bad-text' : ''}>{endpointLabel(monitor.target_reachable)}</small></div></div>
-    <div className="card-metrics"><div className={metricTone(monitor.latency_ms, config.latency_warning_ms)}><span><Signal size={13} /> RTT</span><strong>{simulated && index === 0 ? '---' : latency(monitor.latency_ms)}</strong></div><div className={lossTone(displayLoss)}><span>{lineDown ? <WifiOff className="line-down-icon" size={13} /> : <Wifi size={13} />} LOSS</span><strong>{simulated && index === 0 ? '---' : displayLoss === null ? '---' : `${displayLoss.toFixed(1)}%`}</strong></div><div className={uptimeTone(displayUptime)}><span><Clock3 size={13} /> DAILY UPTIME</span><strong>{displayUptime === null ? '---' : `${displayUptime.toFixed(1)}%`}</strong></div></div>
-    <div className="history-chart"><div className="chart-title"><span>RTT <i className="chart-key gateway" />GW <i className="chart-key target" />TARGET</span><span>{monitor.last_check ? stamp(monitor.last_check) : 'AWAITING DATA'}</span></div><MiniChart samples={history} status={previewStatus} /></div>
+    <div className="endpoint-row"><div><span>GATEWAY <Signal className={`network-icon ${endpointState(gatewayReachability)}`} size={13} /></span><strong>{maskEndpoint(config.gateway_ip, maskNetworkIps) || 'NOT CONFIGURED'}</strong><small className={endpointState(gatewayReachability) === 'signal-down' ? 'bad-text' : ''}>{stale ? 'STALE SAMPLE' : endpointLabel(gatewayReachability)}</small></div><div className="endpoint-link"><span /></div><div><span>REMOTE TARGET <Signal className={`network-icon ${endpointState(targetReachability)}`} size={13} /></span><strong>{maskEndpoint(config.target, maskNetworkIps) || 'NOT CONFIGURED'}</strong><small className={endpointState(targetReachability) === 'signal-down' ? 'bad-text' : ''}>{stale ? 'STALE SAMPLE' : endpointLabel(targetReachability)}</small></div></div>
+    {probeDetails.length > 0 && <div className={`probe-details ${stale || monitor.last_probe_error ? 'has-error' : ''}`} title={probeDetails.join(' · ')}>{probeDetails.join(' · ')}</div>}
+    <div className="card-metrics"><div className={metricTone(stale ? null : monitor.gateway_latency_ms, config.latency_warning_ms)}><span><Signal size={13} /> GATEWAY RTT</span><strong>{latency(stale ? null : monitor.gateway_latency_ms)}</strong></div><div className={`metric-loss ${stale ? 'metric-wait' : ''}`} title="Estimated from the latest 20 single-ping checks"><span>{lineDown ? <WifiOff className="line-down-icon" size={13} /> : <Wifi size={13} />} LOSS · EST.</span><div className="loss-breakdown"><span className={lossTone(stale ? null : displayGatewayLoss, config.packet_loss_warning_pct)}><small>GW</small><strong>{stale || displayGatewayLoss == null ? '---' : `${displayGatewayLoss.toFixed(1)}%`}</strong></span><i>/</i><span className={lossTone(stale ? null : displayTargetLoss, config.packet_loss_warning_pct)}><small>TGT</small><strong>{stale || displayTargetLoss == null ? '---' : `${displayTargetLoss.toFixed(1)}%`}</strong></span></div></div><div className={uptimeTone(displayUptime)} title={`Coverage of the current IST day: ${monitor.uptime_coverage_pct == null ? 'no samples' : `${monitor.uptime_coverage_pct.toFixed(1)}%`} (stale gaps excluded)`}><span><Clock3 size={13} /> UPTIME / 24H</span><strong>{displayUptime === null ? '---' : `${displayUptime.toFixed(1)}%`}</strong></div><div className={metricTone(stale ? null : monitor.latency_ms, config.latency_warning_ms)}><span><Signal size={13} /> TARGET RTT</span><strong>{latency(stale ? null : monitor.latency_ms)}</strong></div></div>
+    <div className="history-chart"><div className="chart-title"><span>RTT <i className="chart-key gateway" />GW <i className="chart-key target" />TARGET <i className="chart-key outage" />DOWN</span><span>{monitor.last_check ? stamp(monitor.last_check) : 'AWAITING DATA'}</span></div><MiniChart samples={history} /></div>
     <div className="throughput"><div><span><i className="rx-arrow">↓</i> RX / IN</span><strong>{rate(monitor.rx_bps)}</strong></div><div><span><i className="tx-arrow">↑</i> TX / OUT</span><strong>{rate(monitor.tx_bps)}</strong></div><div className="route-note"><Router size={13} /><span>{monitor.route_strategy === 'source-address' ? `SRC ${config.source_ip}` : 'WINDOWS DEFAULT ROUTE'}</span></div></div>
-    {simulated && index < 2 && <div className="sim-card-tag">SIMULATED PREVIEW</div>}
   </article>;
-}
+});
 
-function MiniChart({ samples, status }: { samples: Sample[]; status: string }) {
-  const valid = samples.flatMap((item) => [item.gateway_latency_ms, item.latency_ms]).filter((value): value is number => value !== null);
-  if (!valid.length) return <div className="chart-empty"><span />NO HISTORICAL MEASUREMENTS</div>;
-  const minimum = Math.min(...valid);
-  const maximum = Math.max(...valid);
-  const padding = Math.max((maximum - minimum) * 0.2, maximum * 0.08, 0.1);
+function MiniChart({ samples }: { samples: Sample[] }) {
+  const gatewayData = splitLatencySeries(samples, (sample) => sample.gateway_latency_ms, (sample) => sample.gateway_reachable);
+  const targetData = splitLatencySeries(samples, (sample) => sample.latency_ms, (sample) => sample.target_reachable);
+  const valid = [...gatewayData, ...targetData].flatMap((segment) => segment.map((point) => point.value));
+  const outages = samples.flatMap((sample, index) => (
+    ['down', 'gateway_down', 'upstream_down', 'application_down'].includes(sample.status) ? [index] : []
+  ));
+  if (!valid.length && !outages.length) return <div className="chart-empty"><span />NO HISTORICAL MEASUREMENTS</div>;
+  const minimum = valid.length ? Math.min(...valid) : 0;
+  const maximum = valid.length ? Math.max(...valid) : 1;
+  const padding = Math.max((maximum - minimum) * 0.1, 0.05);
   const lowerBound = Math.max(0, minimum - padding);
   const upperBound = maximum + padding;
   const range = Math.max(upperBound - lowerBound, 0.2);
-  const pathFor = (readLatency: (item: Sample) => number | null) => {
-    const commands: string[] = [];
-    let connected = false;
-    samples.forEach((item, index) => {
-      const value = readLatency(item);
-      if (value === null) { connected = false; return; }
-      const x = index / Math.max(1, samples.length - 1) * 100;
-      const y = 25 - (value - lowerBound) / range * 22;
-      commands.push(`${connected ? 'L' : 'M'}${x.toFixed(2)},${y.toFixed(2)}`);
-      connected = true;
-    });
-    return commands.join(' ');
-  };
-  const gatewayPath = pathFor((item) => item.gateway_latency_ms);
-  const targetPath = pathFor((item) => item.latency_ms);
-  return <svg viewBox="0 0 100 30" preserveAspectRatio="none" className={`chart-svg ${status}`} aria-label="Gateway and target RTT history"><line x1="0" x2="100" y1="26" y2="26" className="chart-axis" />{gatewayPath && <path d={gatewayPath} className="chart-gateway-line" />}{targetPath && <path d={targetPath} className="chart-target-line" />}</svg>;
+  const coordinates = (segments: Array<Array<{ index: number; value: number }>>) => segments.map((segment) =>
+    segment.map(({ index, value }) => [
+      index / Math.max(1, samples.length - 1) * 100,
+      27 - (value - lowerBound) / range * 26,
+    ] as [number, number]),
+  );
+  const gatewaySegments = coordinates(gatewayData);
+  const targetSegments = coordinates(targetData);
+  const pathFor = (segments: Array<Array<[number, number]>>) => segments
+    .map((points) => points.map(([x, y], index) => `${index ? 'L' : 'M'}${x.toFixed(2)},${y.toFixed(2)}`).join(' '))
+    .join(' ');
+  const areaFor = (segments: Array<Array<[number, number]>>) => segments
+    .filter((points) => points.length > 1)
+    .map((points) => `M${points[0][0].toFixed(2)},28 ${points.map(([x, y]) => `L${x.toFixed(2)},${y.toFixed(2)}`).join(' ')} L${points[points.length - 1][0].toFixed(2)},28 Z`)
+    .join(' ');
+  const targetPath = pathFor(targetSegments);
+  const gatewayPath = pathFor(gatewaySegments);
+  const gatewayAreaPath = areaFor(gatewaySegments);
+  const lonePoints = (segments: Array<Array<[number, number]>>) => segments.flatMap((segment) => segment.length === 1 ? segment : []);
+  const xFor = (index: number) => index / Math.max(1, samples.length - 1) * 100;
+  return <svg viewBox="0 0 100 30" preserveAspectRatio="none" className="chart-svg" aria-label="Gateway and target RTT history"><line x1="0" x2="100" y1="28" y2="28" className="chart-axis" />{gatewayAreaPath && <path d={gatewayAreaPath} className="chart-gateway-area" />}{targetPath && <path d={targetPath} className="chart-target-line" />}{gatewayPath && <path d={gatewayPath} className="chart-gateway-line" />}{lonePoints(gatewaySegments).map(([x, y], index) => <circle key={`gateway-point-${index}`} cx={x} cy={y} r={0.9} className="chart-gateway-point" />)}{lonePoints(targetSegments).map(([x, y], index) => <circle key={`target-point-${index}`} cx={x} cy={y} r={0.9} className="chart-target-point" />)}{outages.map((index) => <circle key={`outage-${index}`} cx={xFor(index)} cy="29" r={1.2} className="chart-outage-marker"><title>Monitor down: {samples[index].status}</title></circle>)}</svg>;
 }
 
 function MonitorForm({ value, files, maskNetworkIps, onMaskNetworkIpsChange, onChange, onSubmit, onRemove, isNew, onTestAudio, onUploadAudio }: { value: MonitorConfig; files: string[]; maskNetworkIps: boolean; onMaskNetworkIpsChange: (masked: boolean) => void; onChange: (value: MonitorConfig) => void; onSubmit: (event: React.FormEvent) => void; onRemove: () => void; isNew: boolean; onTestAudio: (file: string) => void; onUploadAudio: (file: File) => Promise<string> }) {

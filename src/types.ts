@@ -31,11 +31,30 @@ export interface MonitorConfig {
 export interface Sample {
   checked_at: string;
   status: MonitorStatus;
+  gateway_reachable: boolean | number | null;
+  target_reachable: boolean | number | null;
   gateway_latency_ms: number | null;
   latency_ms: number | null;
   packet_loss_pct: number | null;
+  gateway_packet_loss_pct: number | null;
+  target_packet_loss_pct: number | null;
+  gateway_failure_reason?: string | null;
+  gateway_responder?: string | null;
+  target_failure_reason?: string | null;
+  target_responder?: string | null;
+  tcp_reachable?: boolean | number | null;
+  http_reachable?: boolean | number | null;
   rx_bps: number | null;
   tx_bps: number | null;
+}
+
+export interface ProbeDiagnostics {
+  gateway_failure_reason: string | null;
+  gateway_responder: string | null;
+  target_failure_reason: string | null;
+  target_responder: string | null;
+  tcp_reachable: boolean | number | null;
+  http_reachable: boolean | number | null;
 }
 
 export interface MonitorView {
@@ -48,9 +67,14 @@ export interface MonitorView {
   gateway_latency_ms: number | null;
   latency_ms: number | null;
   packet_loss_pct: number | null;
+  gateway_packet_loss_pct: number | null;
+  target_packet_loss_pct: number | null;
   rx_bps: number | null;
   tx_bps: number | null;
   uptime_pct_24h: number | null;
+  uptime_coverage_pct?: number | null;
+  probe_diagnostics?: ProbeDiagnostics | null;
+  last_probe_error?: string | null;
   route_strategy: string;
   connected_clients: { count: number | null; source: string; endpoint: string };
   history: Sample[];

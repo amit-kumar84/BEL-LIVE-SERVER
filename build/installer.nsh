@@ -13,13 +13,22 @@ Var AuthorizedCheckbox
   Page custom DeploymentOptionsPage DeploymentOptionsPageLeave
 !macroend
 
-!macro customInit
-  nsExec::ExecToLog 'sc.exe stop BELCyberNOCBackend'
-  nsExec::ExecToLog 'taskkill.exe /F /T /IM "BEL CyberNOC.exe"'
-  nsExec::ExecToLog 'taskkill.exe /F /T /IM "CyberNOCBackend.exe"'
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq ''python.exe'' -and $$_.CommandLine -like ''*uvicorn app.main:app*--app-dir backend*--port 8000*'' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"'
-  Sleep 1500
-!macroend
+Function StopExistingServices
+  DetailPrint "Stopping existing BEL CyberNOC frontend and backend..."
+  WriteRegDWORD HKCU "Software\BEL CyberNOC" "KeepAlive" 0
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=stop-existing.ps1 "${BUILD_RESOURCES_DIR}\stop-existing.ps1"
+  nsExec::ExecToLog /TIMEOUT=60000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-existing.ps1"'
+  Pop $0
+  ${If} $0 == "error"
+  ${OrIf} $0 == "timeout"
+  ${OrIf} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Unable to stop an existing BEL CyberNOC service or process (installer status: $0). Restart Windows, then run this installer again."
+    Abort
+  ${EndIf}
+  Sleep 1000
+FunctionEnd
 
 Function DeploymentOptionsPage
   nsDialogs::Create 1018
@@ -62,12 +71,19 @@ Function DeploymentOptionsPageLeave
   ${EndIf}
 
   ${NSD_GetState} $KeepAliveCheckbox $KeepAliveEnabled
+  Call StopExistingServices
 FunctionEnd
 !endif
 
 !macro customInstall
   SetShellVarContext current
   CreateDirectory "C:\CyberNOC\audio"
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "C:\CyberNOC\audio" /grant *S-1-5-32-545:(OI)(CI)M /T'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Unable to grant the BEL CyberNOC audio folder the permissions required for audio uploads (installer status: $0)."
+    Abort
+  ${EndIf}
   CreateDirectory "$SMPROGRAMS\BEL CyberNOC"
   CreateShortCut "$SMPROGRAMS\BEL CyberNOC\Alert Audio Folder.lnk" "C:\CyberNOC\audio"
   IfFileExists "C:\CyberNOC\audio\down-default-alert.mp3" defaultDownAudioExists
